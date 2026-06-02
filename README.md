@@ -17,9 +17,30 @@ di dipendenze native. Footprint minimo: ideale per un Atom/2 GB.
 - 🧠 **Personalità** (`soul.md`) e **memoria a lungo termine** (`memory.md`)
   editabili; l'agente può aggiornare la memoria da solo e proporre modifiche al
   proprio carattere (con conferma).
-- 🎚️ Selettore del **livello di ragionamento** (thinking budget di Gemini).
+- 🎚️ Selettore del **livello di ragionamento** (thinking budget di Gemini / `reasoning.effort` di Codex).
+- 🔁 **Due provider** a scelta: **Gemini** (chiave API a consumo) oppure il tuo
+  **abbonamento ChatGPT** (Plus/Pro) via OAuth Codex — vedi sotto.
 - ⌨️ Conferma comandi e stop generazione **da tastiera** (Invio / N / Esc).
 - 🖥️ Versione **da terminale** di fallback (`agente.py`) se Tkinter non è disponibile.
+
+## Provider ChatGPT (abbonamento, via Codex)
+In alternativa alla chiave Gemini puoi usare il tuo **abbonamento ChatGPT**
+(lo stesso meccanismo di Codex CLI / opencode). Strategia consigliata per il
+netbook: **login sul PC principale + copia del file token**.
+
+```bash
+# sul PC principale (con browser):
+python3 provider_chatgpt.py login      # apre il browser, fai login OpenAI
+python3 provider_chatgpt.py status     # verifica i token salvati
+# poi copia ~/.config/agente/codex-auth.json sul netbook in ~/.config/agente/
+```
+
+Il netbook **rinnova da solo** l'access_token col refresh_token (niente browser
+lì). Dalla GUI: *Impostazioni → Provider → ChatGPT*. La porta di callback è 1455
+con fallback automatico a 1457 (utile se 1455 è occupata, es. da browseros).
+
+> Nota ToS: gli endpoint `chatgpt.com/backend-api/codex/*` sono API private di
+> OpenAI — uso personale, non commerciale; possono cambiare senza preavviso.
 
 ## Requisiti
 - Python 3.7+
@@ -56,8 +77,10 @@ python3 agente.py
 | File | Cos'è |
 |---|---|
 | `agente_gui.py` | Interfaccia grafica (versione principale) |
+| `provider_chatgpt.py` | Provider abbonamento ChatGPT (OAuth Codex), pure stdlib |
 | `agente.py` / `agente_semplice.py` | Versione da terminale (fallback) |
-| `_test_gui.py` | Test headless (`xvfb-run -a python3 _test_gui.py`) |
+| `_test_gui.py` | Test headless GUI (`xvfb-run -a python3 _test_gui.py`) |
+| `_test_provider.py` | Test headless del provider ChatGPT (`python3 _test_provider.py`) |
 | `prompt-tema-q4os.txt` | Prompt di esempio per generare temi colore Q4OS/TDE |
 
 ## Dove sono i dati

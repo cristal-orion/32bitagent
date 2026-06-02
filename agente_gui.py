@@ -35,9 +35,17 @@ import threading
 import subprocess
 import urllib.request
 import urllib.error
+import imaplib
+import email
+from email.header import decode_header
 
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
+
+try:
+    import provider_chatgpt  # provider alternativo: abbonamento ChatGPT via Codex
+except Exception:
+    provider_chatgpt = None
 
 # ----------------------------------------------------------------------------
 # Configurazione e percorsi
@@ -50,6 +58,7 @@ CHATS_DIR = os.path.join(CONFIG_DIR, "chats")
 SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
 SOUL_FILE = os.path.join(CONFIG_DIR, "soul.md")      # carattere/personalita'
 MEMORY_FILE = os.path.join(CONFIG_DIR, "memory.md")  # memoria a lungo termine
+EMAIL_CONFIG = os.path.join(CONFIG_DIR, "email.json")  # casella broodnet
 
 DEFAULT_SOUL = (
     "# Personalita'\n\n"
@@ -66,8 +75,11 @@ DEFAULT_SETTINGS = {
     "theme": "aero",
     "font_size": 11,
     "thinking": "Bilanciato",
+    "provider": "gemini",        # "gemini" | "chatgpt"
+    "codex_model": "gpt-5.5",    # modello usato col provider ChatGPT
 }
 MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro", "gemini-3.5-flash"]
+CODEX_MODELS = ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini"]
 
 # Livello di ragionamento -> thinkingBudget di Gemini (token di pensiero).
 # 0 = niente ragionamento (piu' veloce/economico), -1 = dinamico (decide il modello).
@@ -110,6 +122,76 @@ def ensure_personality_files():
     if not os.path.exists(MEMORY_FILE):
         with open(MEMORY_FILE, "w") as f:
             f.write("")
+    if not os.path.exists(EMAIL_CONFIG):
+        with open(EMAIL_CONFIG, "w") as f:
+            json.dump({"address": "", "password": "",
+                       "imap_host": "imap.gmail.com", "imap_port": 993},
+                      f, indent=2)
+
+
+# ---- Email (casella broodnet, ricezione via IMAP, solo libreria standard) ----
+
+def load_email_config():
+    try:
+        with open(EMAIL_CONFIG) as f:
+            cfg = json.load(f)
+        if cfg.get("address") and (cfg.get("password") or cfg.get("token")):
+            return cfg
+    except Exception:
+        pass
+    return None
+
+
+def _decode_mime(value):
+    out = []
+    for txt, enc in decode_header(value or ""):
+        if isinstance(txt, bytes):
+            out.append(txt.decode(enc or "utf-8", "replace"))
+        else:
+            out.append(txt)
+    return "".join(out)
+
+
+def parse_email(raw_bytes):
+    """Estrae mittente, oggetto, testo e immagini allegate da una mail grezza."""
+    msg = email.message_from_bytes(raw_bytes)
+    text = ""
+    images = []
+    for part in msg.walk():
+        ctype = part.get_content_type()
+        disp = str(part.get("Content-Disposition") or "")
+        if ctype == "text/plain" and "attachment" not in disp and not text:
+            payload = part.get_payload(decode=True)
+            if payload:
+                text = payload.decode(part.get_content_charset() or "utf-8", "replace")
+        elif ctype.startswith("image/"):
+            payload = part.get_payload(decode=True)
+            if payload:
+                images.append((ctype, payload))
+    return {"from": _decode_mime(msg.get("From", "")),
+            "subject": _decode_mime(msg.get("Subject", "")),
+            "text": text.strip(), "images": images}
+
+
+def fetch_new_emails(cfg, limit=10):
+    """Scarica le email non lette dalla casella broodnet via IMAP (SSL)."""
+    M = imaplib.IMAP4_SSL(cfg["imap_host"], int(cfg.get("imap_port", 993)))
+    try:
+        M.login(cfg["address"], cfg.get("password") or cfg.get("token", ""))
+        M.select("INBOX")
+        typ, data = M.search(None, "UNSEEN")
+        ids = data[0].split() if data and data[0] else []
+        out = []
+        for num in ids[-limit:]:
+            typ, md = M.fetch(num, "(RFC822)")
+            if md and md[0]:
+                out.append(parse_email(md[0][1]))
+        return out
+    finally:
+        try:
+            M.logout()
+        except Exception:
+            pass
 
 
 def build_system_prompt():
@@ -423,6 +505,10 @@ TOOLS = [{
     ]
 }]
 
+# Versione dei tool nel formato Responses API (per il provider ChatGPT/Codex).
+TOOLS_RESPONSES = (provider_chatgpt.tools_to_responses(TOOLS)
+                   if provider_chatgpt else [])
+
 
 # ----------------------------------------------------------------------------
 # Chiamata API Gemini
@@ -592,7 +678,9 @@ class App:
         sub.pack(fill="x", pady=(4, 0))
         self.attach_btn = tk.Button(sub, text="File", command=self.attach_file, relief="flat")
         self.attach_btn.pack(side="left", expand=True, fill="x", padx=(0, 2))
-        self.stop_btn = tk.Button(sub, text="■ Stop", command=self.stop,
+        self.email_btn = tk.Button(sub, text="Email", command=self.check_email, relief="flat")
+        self.email_btn.pack(side="left", expand=True, fill="x", padx=2)
+        self.stop_btn = tk.Button(sub, text="Stop", command=self.stop,
                                   relief="flat", state="disabled")
         self.stop_btn.pack(side="left", expand=True, fill="x", padx=(2, 0))
         self.input = tk.Text(bottom, height=2, width=10, wrap="word",
@@ -667,12 +755,30 @@ class App:
         menubar.add_cascade(label="File", menu=m_file)
 
         m_set = tk.Menu(menubar, tearoff=0)
+
+        # Provider: Gemini (API a consumo) oppure ChatGPT (abbonamento via Codex)
+        self.provider_var = tk.StringVar(value=load_settings().get("provider", "gemini"))
+        m_prov = tk.Menu(m_set, tearoff=0)
+        m_prov.add_radiobutton(label="Gemini (chiave API)", variable=self.provider_var,
+                               value="gemini", command=self._on_provider_change)
+        m_prov.add_radiobutton(label="ChatGPT (abbonamento Codex)",
+                               variable=self.provider_var, value="chatgpt",
+                               command=self._on_provider_change)
+        m_set.add_cascade(label="Provider", menu=m_prov)
+
         self.model_var = tk.StringVar(value=load_settings().get("model"))
         m_model = tk.Menu(m_set, tearoff=0)
         for mod in MODELS:
             m_model.add_radiobutton(label=mod, variable=self.model_var, value=mod,
                                     command=self._on_model_change)
-        m_set.add_cascade(label="Modello", menu=m_model)
+        m_set.add_cascade(label="Modello (Gemini)", menu=m_model)
+
+        self.codex_model_var = tk.StringVar(value=load_settings().get("codex_model", "gpt-5.5"))
+        m_cmodel = tk.Menu(m_set, tearoff=0)
+        for mod in CODEX_MODELS:
+            m_cmodel.add_radiobutton(label=mod, variable=self.codex_model_var, value=mod,
+                                     command=self._on_codex_model_change)
+        m_set.add_cascade(label="Modello (ChatGPT)", menu=m_cmodel)
         m_theme = tk.Menu(m_set, tearoff=0)
         self.theme_var = tk.StringVar(value=load_settings().get("theme"))
         for th in ("aero", "scuro", "chiaro"):
@@ -686,8 +792,12 @@ class App:
                           command=lambda: self._edit_file(SOUL_FILE, "Personalita'"))
         m_set.add_command(label="Memoria (memory.md)...",
                           command=lambda: self._edit_file(MEMORY_FILE, "Memoria"))
+        m_set.add_command(label="Email (IMAP)...",
+                          command=lambda: self._edit_file(EMAIL_CONFIG, "Email (IMAP)"))
         m_set.add_separator()
-        m_set.add_command(label="Cambia chiave API...", command=self._change_key)
+        m_set.add_command(label="Cambia chiave API (Gemini)...", command=self._change_key)
+        m_set.add_command(label="Accedi a ChatGPT (Codex)...", command=self._login_chatgpt)
+        m_set.add_command(label="Stato login ChatGPT", command=self._chatgpt_status)
         menubar.add_cascade(label="Impostazioni", menu=m_set)
 
         m_help = tk.Menu(menubar, tearoff=0)
@@ -712,7 +822,7 @@ class App:
             b.configure(bg=t["accent"], fg="#ffffff", activebackground=t["accent"],
                         activeforeground="#ffffff", highlightthickness=0,
                         disabledforeground="#d7d0f7")
-        for b in (self.rename_btn, self.del_btn, self.attach_btn):
+        for b in (self.rename_btn, self.del_btn, self.attach_btn, self.email_btn):
             b.configure(bg=t["panel"], fg=t["fg"], activebackground=t["sel"],
                         highlightthickness=0)
         self.stop_btn.configure(bg=t["panel"], fg=t["error"], activebackground=t["sel"],
@@ -776,7 +886,8 @@ class App:
         self.header_av.configure(bg=t["header_bg"])
         self._make_circle(self.header_av, initial, t["accent"], "#ffffff", 40)
         self.header_title.configure(text=title)
-        self.header_sub.configure(text="agente • " + self.settings["model"])
+        prov = "ChatGPT" if self.settings.get("provider") == "chatgpt" else "Gemini"
+        self.header_sub.configure(text="agente • %s • %s" % (prov, self._active_model()))
 
     def _on_search(self, _evt):
         self.filter_text = self.search.get().strip().lower()
@@ -856,6 +967,65 @@ class App:
         save_settings(self.settings)
         self._update_header()
         self.set_status("modello: " + self.settings["model"])
+
+    def _on_codex_model_change(self):
+        self.settings["codex_model"] = self.codex_model_var.get()
+        save_settings(self.settings)
+        self._update_header()
+        self.set_status("modello ChatGPT: " + self.settings["codex_model"])
+
+    def _on_provider_change(self):
+        prov = self.provider_var.get()
+        if prov == "chatgpt":
+            if not provider_chatgpt:
+                messagebox.showerror("Provider", "provider_chatgpt.py non trovato.")
+                self.provider_var.set("gemini")
+                return
+            if not provider_chatgpt.have_auth():
+                if messagebox.askyesno("ChatGPT", "Nessun login ChatGPT trovato.\n"
+                                       "Vuoi accedere ora (apre il browser)?"):
+                    self._login_chatgpt()
+                if not provider_chatgpt.have_auth():
+                    self.provider_var.set("gemini")
+                    return
+        self.settings["provider"] = prov
+        save_settings(self.settings)
+        self._update_header()
+        self.set_status("provider: " + prov)
+
+    def _active_model(self):
+        if self.settings.get("provider") == "chatgpt":
+            return self.settings.get("codex_model", "gpt-5.5")
+        return self.settings["model"]
+
+    def _login_chatgpt(self):
+        if not provider_chatgpt:
+            messagebox.showerror("ChatGPT", "provider_chatgpt.py non trovato.")
+            return
+        self.set_status("apro il browser per il login ChatGPT...")
+
+        def worker():
+            try:
+                tokens = provider_chatgpt.login()
+                self.ui_queue.put(("chatgpt_login_ok", tokens.get("account_id")))
+            except Exception as e:
+                self.ui_queue.put(("chatgpt_login_err", str(e)))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _chatgpt_status(self):
+        if not provider_chatgpt:
+            messagebox.showerror("ChatGPT", "provider_chatgpt.py non trovato.")
+            return
+        a = provider_chatgpt.load_auth()
+        if not a:
+            messagebox.showinfo("ChatGPT", "Nessun login salvato.\n"
+                                "Usa \"Accedi a ChatGPT (Codex)...\" sul PC, poi copia\n"
+                                "~/.config/agente/codex-auth.json sul netbook.")
+            return
+        left = int(a.get("expires_at", 0)) - int(time.time())
+        stato = "scaduto (verra' rinnovato)" if left < 0 else "valido per ~%d min" % (left // 60)
+        messagebox.showinfo("ChatGPT", "Login presente.\naccount_id: %s\naccess_token: %s"
+                            % (a.get("account_id"), stato))
 
     def _on_think_change(self, _val=None):
         self.settings["thinking"] = self.think_var.get()
@@ -1125,6 +1295,46 @@ class App:
         except Exception as e:
             messagebox.showerror("Errore", str(e))
 
+    # --- email (casella broodnet) --------------------------------------------
+    def check_email(self):
+        if self.busy:
+            return
+        cfg = load_email_config()
+        if not cfg:
+            messagebox.showinfo(
+                "Email da configurare",
+                "Apri  Impostazioni -> Email  e inserisci 'address' e 'password' "
+                "(per Gmail: una app-password), poi riprova.")
+            return
+        self.email_btn.configure(state="disabled")
+        self.set_status("controllo email...")
+        threading.Thread(target=self._email_worker, args=(cfg,), daemon=True).start()
+
+    def _email_worker(self, cfg):
+        try:
+            emails = fetch_new_emails(cfg)
+            self.ui_queue.put(("email", emails))
+        except Exception as e:
+            self.ui_queue.put(("email_error", str(e)))
+
+    def _load_emails(self, emails):
+        self.email_btn.configure(state="normal")
+        if not emails:
+            self.set_status("nessuna email nuova")
+            return
+        texts = []
+        nimg = 0
+        for m in emails:
+            head = "[Email da %s — %s]" % (m["from"], m["subject"] or "(senza oggetto)")
+            texts.append(head + (("\n" + m["text"]) if m["text"] else ""))
+            for mime, raw in m["images"]:
+                self._add_pending(mime, raw)
+                nimg += 1
+        self.input.delete("1.0", "end")
+        self.input.insert("1.0", "\n\n".join(texts))
+        self.set_status("%d email, %d immagini caricate — rivedi e premi Invia"
+                        % (len(emails), nimg))
+
     # --- invio ed esecuzione del turno ---------------------------------------
     def _on_return(self, _evt):
         if self.awaiting_confirm:
@@ -1175,8 +1385,18 @@ class App:
             for _ in range(MAX_TOOL_TURNS):
                 if self.cancel.is_set():
                     break
-                resp = call_gemini(self.api_key, contents, self.settings["model"],
-                                   self.settings.get("thinking", "Bilanciato"), system)
+                if self.settings.get("provider") == "chatgpt":
+                    if not provider_chatgpt:
+                        self.ui_queue.put(("error", "provider_chatgpt.py non trovato"))
+                        break
+                    resp = provider_chatgpt.call(
+                        contents, self.settings.get("codex_model", "gpt-5.5"),
+                        self.settings.get("thinking", "Bilanciato"), system,
+                        TOOLS_RESPONSES, cancel=self.cancel,
+                        cache_key="chat-" + str(chat.get("id", "")))
+                else:
+                    resp = call_gemini(self.api_key, contents, self.settings["model"],
+                                       self.settings.get("thinking", "Bilanciato"), system)
                 if "error" in resp:
                     self.ui_queue.put(("error", resp["error"].get("message", "errore")))
                     break
@@ -1216,6 +1436,9 @@ class App:
     def _web_search(self, query):
         if self.cancel.is_set():
             return {"error": "interrotto"}
+        if not self.api_key:
+            return {"error": "ricerca web non disponibile: serve una chiave Gemini "
+                    "(Impostazioni > Cambia chiave API)."}
         if not query.strip():
             return {"error": "query vuota"}
         return gemini_builtin_call(
@@ -1227,6 +1450,9 @@ class App:
     def _web_fetch(self, url):
         if self.cancel.is_set():
             return {"error": "interrotto"}
+        if not self.api_key:
+            return {"error": "lettura web non disponibile: serve una chiave Gemini "
+                    "(Impostazioni > Cambia chiave API)."}
         if not url.strip():
             return {"error": "url vuoto"}
         return gemini_builtin_call(
@@ -1264,8 +1490,26 @@ class App:
                 elif kind == "error":
                     self.set_status("Errore: " + ev[1])
                     self._append_error(ev[1])
+                elif kind == "email":
+                    self._load_emails(ev[1])
+                elif kind == "email_error":
+                    self.email_btn.configure(state="normal")
+                    self.set_status("Errore email: " + ev[1])
+                    messagebox.showerror("Errore email", ev[1])
                 elif kind == "confirm":
                     self._handle_confirm(ev[1], ev[2], ev[3])
+                elif kind == "chatgpt_login_ok":
+                    self.provider_var.set("chatgpt")
+                    self.settings["provider"] = "chatgpt"
+                    save_settings(self.settings)
+                    self._update_header()
+                    self.set_status("login ChatGPT riuscito")
+                    messagebox.showinfo("ChatGPT", "Login riuscito!\naccount_id: %s\n\n"
+                                        "Per il netbook: copia ~/.config/agente/"
+                                        "codex-auth.json sul netbook." % ev[1])
+                elif kind == "chatgpt_login_err":
+                    self.set_status("login ChatGPT fallito")
+                    messagebox.showerror("ChatGPT", "Login fallito:\n" + ev[1])
         except queue.Empty:
             pass
         self.root.after(80, self._poll)
@@ -1321,7 +1565,12 @@ def ask_api_key(root):
 def main():
     root = tk.Tk()
     api_key = load_api_key()
-    if not api_key:
+    # Se uso il provider ChatGPT e ho gia' un login Codex, posso partire anche
+    # senza chiave Gemini (le tool web resteranno disabilitate finche' non la metto).
+    s = load_settings()
+    chatgpt_ready = (s.get("provider") == "chatgpt" and provider_chatgpt
+                     and provider_chatgpt.have_auth())
+    if not api_key and not chatgpt_ready:
         root.withdraw()
         api_key = ask_api_key(root)
         if not api_key:

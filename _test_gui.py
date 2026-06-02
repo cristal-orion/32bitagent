@@ -77,6 +77,51 @@ def main():
     app.model_var.set("gemini-2.5-flash-lite"); app._on_model_change(); pump(root)
     print("[ok] cambio modello:", app.settings["model"])
 
+    # --- provider ChatGPT (Codex) con call simulata ------------------------
+    if A.provider_chatgpt is not None:
+        CSTEP = {"n": 0}
+        def fake_codex(contents, model, thinking="Bilanciato", system="",
+                       tools=None, cancel=None, on_text=None, cache_key=None,
+                       timeout=300):
+            CSTEP["n"] += 1
+            if CSTEP["n"] == 1:
+                return {"candidates": [{"content": {"role": "model", "parts": [
+                    {"_codex_reasoning": {"type": "reasoning", "id": "r1",
+                                          "encrypted_content": "ENC"}},
+                    {"functionCall": {"name": "list_dir", "args": {"path": "."},
+                                      "id": "call_1"}}]}}]}
+            return {"candidates": [{"content": {"role": "model", "parts": [
+                {"text": "Risposta via ChatGPT/Codex (simulata)."}]}}]}
+        A.provider_chatgpt.call = fake_codex
+        A.provider_chatgpt.have_auth = lambda: True
+
+        app.settings["provider"] = "chatgpt"; app.provider_var.set("chatgpt")
+        app._on_provider_change(); pump(root)
+        assert app._active_model() == app.settings["codex_model"]
+        print("[ok] provider ChatGPT attivo, modello:", app._active_model())
+
+        app.new_chat(); pump(root)
+        app.input.insert("1.0", "elenca i file via codex")
+        app.send()
+        for _ in range(80):
+            pump(root, 5)
+            time.sleep(0.05)
+            if not app.busy:
+                break
+        assert not app.busy, "il turno ChatGPT non si e' concluso"
+        # verifica che il reasoning cifrato sia stato conservato fra le parti
+        has_reason = any("_codex_reasoning" in p
+                         for c in app.current["contents"] for p in c.get("parts", []))
+        assert has_reason, "reasoning cifrato non conservato"
+        texts = [p["text"] for c in app.current["contents"]
+                 for p in c.get("parts", []) if "text" in p]
+        assert any("Codex" in t for t in texts), "manca la risposta finale Codex"
+        print("[ok] turno ChatGPT completato (tool + reasoning + testo)")
+
+        app.settings["provider"] = "gemini"; app.provider_var.set("gemini")
+        app._on_provider_change(); pump(root)
+        print("[ok] ritorno a Gemini")
+
     assert app._confirm("test") is True
     print("[ok] conferma tool (auto-approve)")
 
