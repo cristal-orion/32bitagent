@@ -1,0 +1,21 @@
+PROMPT — Generatore di temi colore per Q4OS (Trinity / TDE)
+===========================================================
+
+Incolla questo nell'agente quando vuoi creare/personalizzare un tema di Q4OS.
+
+-----------------------------------------------------------
+Sei su Q4OS (desktop Trinity / TDE). Trova dove sono salvati gli schemi di
+colore ".kcsrc" (cerca con `find` in ~/.trinity e /opt/trinity). Mostrami il
+contenuto di uno schema esistente come esempio, per capire il formato. Poi crea
+un nuovo schema chiamato "Viola Michele" con sfondo scuro e accenti viola
+(#7c5cff), salvandolo nella cartella degli schemi dell'utente, così lo posso
+scegliere dal Centro di controllo -> Aspetto e temi -> Colori.
+-----------------------------------------------------------
+
+Note utili:
+- I comandi `find` / `cat` sono di sola lettura: puoi approvarli con Invio.
+- Quando l'agente scrive il file .kcsrc, controlla il percorso prima di confermare.
+- Le chiavi di un .kcsrc sono colori R,G,B (es. background=30,30,40,
+  foreground=224,224,224, selectBackground=124,92,255, buttonBackground=...).
+- Per applicare: Centro di controllo -> Aspetto e temi -> Colori -> Importa schema.
+- Puoi far ricordare all'agente i tuoi colori preferiti dicendogli "ricordati che...".
