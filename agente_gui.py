@@ -756,29 +756,24 @@ class App:
 
         m_set = tk.Menu(menubar, tearoff=0)
 
-        # Provider: Gemini (API a consumo) oppure ChatGPT (abbonamento via Codex)
-        self.provider_var = tk.StringVar(value=load_settings().get("provider", "gemini"))
-        m_prov = tk.Menu(m_set, tearoff=0)
-        m_prov.add_radiobutton(label="Gemini (chiave API)", variable=self.provider_var,
-                               value="gemini", command=self._on_provider_change)
-        m_prov.add_radiobutton(label="ChatGPT (abbonamento Codex)",
-                               variable=self.provider_var, value="chatgpt",
-                               command=self._on_provider_change)
-        m_set.add_cascade(label="Provider", menu=m_prov)
-
-        self.model_var = tk.StringVar(value=load_settings().get("model"))
+        # UNICO menu Modello: scegliere un modello imposta anche il provider.
+        # (vars provider/model/codex tenute in sync per compatibilita' interna)
+        s0 = load_settings()
+        self.provider_var = tk.StringVar(value=s0.get("provider", "gemini"))
+        self.model_var = tk.StringVar(value=s0.get("model"))
+        self.codex_model_var = tk.StringVar(value=s0.get("codex_model", "gpt-5.5"))
+        self.model_pick = tk.StringVar(value=self._current_pick())
         m_model = tk.Menu(m_set, tearoff=0)
+        m_model.add_command(label="— Gemini (chiave API) —", state="disabled")
         for mod in MODELS:
-            m_model.add_radiobutton(label=mod, variable=self.model_var, value=mod,
-                                    command=self._on_model_change)
-        m_set.add_cascade(label="Modello (Gemini)", menu=m_model)
-
-        self.codex_model_var = tk.StringVar(value=load_settings().get("codex_model", "gpt-5.5"))
-        m_cmodel = tk.Menu(m_set, tearoff=0)
+            m_model.add_radiobutton(label="   " + mod, variable=self.model_pick,
+                                    value="gemini::" + mod, command=self._on_model_pick)
+        m_model.add_separator()
+        m_model.add_command(label="— ChatGPT (abbonamento) —", state="disabled")
         for mod in CODEX_MODELS:
-            m_cmodel.add_radiobutton(label=mod, variable=self.codex_model_var, value=mod,
-                                     command=self._on_codex_model_change)
-        m_set.add_cascade(label="Modello (ChatGPT)", menu=m_cmodel)
+            m_model.add_radiobutton(label="   " + mod, variable=self.model_pick,
+                                    value="chatgpt::" + mod, command=self._on_model_pick)
+        m_set.add_cascade(label="Modello e provider", menu=m_model)
         m_theme = tk.Menu(m_set, tearoff=0)
         self.theme_var = tk.StringVar(value=load_settings().get("theme"))
         for th in ("aero", "scuro", "chiaro"):
@@ -974,24 +969,45 @@ class App:
         self._update_header()
         self.set_status("modello ChatGPT: " + self.settings["codex_model"])
 
-    def _on_provider_change(self):
-        prov = self.provider_var.get()
+    def _current_pick(self):
+        prov = self.settings.get("provider", "gemini")
+        mod = (self.settings.get("codex_model", "gpt-5.5") if prov == "chatgpt"
+               else self.settings.get("model"))
+        return "%s::%s" % (prov, mod)
+
+    def _on_model_pick(self):
+        prov, mod = self.model_pick.get().split("::", 1)
         if prov == "chatgpt":
-            if not provider_chatgpt:
-                messagebox.showerror("Provider", "provider_chatgpt.py non trovato.")
-                self.provider_var.set("gemini")
+            if not provider_chatgpt or not provider_chatgpt.have_auth():
+                where = provider_chatgpt.AUTH_FILE if provider_chatgpt else "?"
+                messagebox.showerror(
+                    "ChatGPT non disponibile",
+                    "Per usare ChatGPT serve il file token qui:\n\n  %s\n\n"
+                    "Sul netbook: copia la chiavetta e RINOMINALO in "
+                    "'codex-auth.json' (non .txt) dentro ~/.config/agente/.\n"
+                    "Poi riprova. (Resto su Gemini.)" % where)
+                self.model_pick.set(self._current_pick())   # ripristina la scelta
                 return
-            if not provider_chatgpt.have_auth():
-                if messagebox.askyesno("ChatGPT", "Nessun login ChatGPT trovato.\n"
-                                       "Vuoi accedere ora (apre il browser)?"):
-                    self._login_chatgpt()
-                if not provider_chatgpt.have_auth():
-                    self.provider_var.set("gemini")
-                    return
-        self.settings["provider"] = prov
+            self.settings["provider"] = "chatgpt"
+            self.settings["codex_model"] = mod
+            self.codex_model_var.set(mod)
+        else:
+            self.settings["provider"] = "gemini"
+            self.settings["model"] = mod
+            self.model_var.set(mod)
+        self.provider_var.set(self.settings["provider"])
         save_settings(self.settings)
         self._update_header()
-        self.set_status("provider: " + prov)
+        nome = "ChatGPT" if prov == "chatgpt" else "Gemini"
+        self.set_status("ora uso: %s — %s" % (nome, mod))
+
+    def _on_provider_change(self):
+        # mantenuto per compatibilita': delega al picker unificato
+        prov = self.provider_var.get()
+        mod = (self.settings.get("codex_model", "gpt-5.5") if prov == "chatgpt"
+               else self.settings.get("model"))
+        self.model_pick.set("%s::%s" % (prov, mod))
+        self._on_model_pick()
 
     def _active_model(self):
         if self.settings.get("provider") == "chatgpt":
@@ -1017,15 +1033,20 @@ class App:
             messagebox.showerror("ChatGPT", "provider_chatgpt.py non trovato.")
             return
         a = provider_chatgpt.load_auth()
+        path = provider_chatgpt.AUTH_FILE
         if not a:
-            messagebox.showinfo("ChatGPT", "Nessun login salvato.\n"
-                                "Usa \"Accedi a ChatGPT (Codex)...\" sul PC, poi copia\n"
-                                "~/.config/agente/codex-auth.json sul netbook.")
+            messagebox.showinfo("ChatGPT", "Nessun login trovato in:\n  %s\n\n"
+                                "Sul PC: \"Accedi a ChatGPT (Codex)...\".\n"
+                                "Sul netbook: copia il token dalla chiavetta e "
+                                "RINOMINALO in 'codex-auth.json' (non .txt) in "
+                                "~/.config/agente/." % path)
             return
         left = int(a.get("expires_at", 0)) - int(time.time())
         stato = "scaduto (verra' rinnovato)" if left < 0 else "valido per ~%d min" % (left // 60)
-        messagebox.showinfo("ChatGPT", "Login presente.\naccount_id: %s\naccess_token: %s"
-                            % (a.get("account_id"), stato))
+        attivo = " — ATTIVO" if self.settings.get("provider") == "chatgpt" else \
+                 " — NON attivo (selezionalo da Modello e provider)"
+        messagebox.showinfo("ChatGPT", "Login presente%s.\nfile: %s\naccount_id: %s\n"
+                            "access_token: %s" % (attivo, path, a.get("account_id"), stato))
 
     def _on_think_change(self, _val=None):
         self.settings["thinking"] = self.think_var.get()
@@ -1380,7 +1401,13 @@ class App:
 
     def _worker(self, chat):
         contents = chat["contents"]
-        system = build_system_prompt()
+        prov = self.settings.get("provider", "gemini")
+        nome = ("ChatGPT (abbonamento, via Codex)" if prov == "chatgpt"
+                else "Google Gemini (API)")
+        ident = ("\n\n=== PROVIDER ATTUALE ===\nStai girando tramite %s, modello "
+                 "'%s'. Se l'utente ti chiede quale modello/provider usi, "
+                 "rispondi questo." % (nome, self._active_model()))
+        system = build_system_prompt() + ident
         try:
             for _ in range(MAX_TOOL_TURNS):
                 if self.cancel.is_set():
@@ -1502,6 +1529,7 @@ class App:
                     self.provider_var.set("chatgpt")
                     self.settings["provider"] = "chatgpt"
                     save_settings(self.settings)
+                    self.model_pick.set(self._current_pick())
                     self._update_header()
                     self.set_status("login ChatGPT riuscito")
                     messagebox.showinfo("ChatGPT", "Login riuscito!\naccount_id: %s\n\n"
