@@ -42,6 +42,8 @@ from email.header import decode_header
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
+import strumenti            # tool: file, ricerca, sistema, lavori in background
+
 try:
     import provider_chatgpt  # provider alternativo: abbonamento ChatGPT via Codex
 except Exception:
@@ -77,6 +79,8 @@ DEFAULT_SETTINGS = {
     "thinking": "Bilanciato",
     "provider": "gemini",        # "gemini" | "chatgpt"
     "codex_model": "gpt-5.5",    # modello usato col provider ChatGPT
+    "workdir": "",               # cartella di lavoro ("" = quella di avvio)
+    "auto_safe": True,           # comandi in sola lettura senza conferma
 }
 MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro", "gemini-3.5-flash"]
 CODEX_MODELS = ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini"]
@@ -92,17 +96,36 @@ THUMB_MAX_PX = 260
 
 SYSTEM_PROMPT = (
     "Sei un assistente di coding con interfaccia grafica, su un computer Linux "
-    "vecchio e poco potente. Sii conciso e diretto. Usa i tool per leggere/"
-    "scrivere file ed eseguire comandi quando serve, invece di limitarti a "
-    "descrivere. Hai anche 'web_search' per cercare informazioni aggiornate sul "
-    "web e 'web_fetch' per leggere il contenuto di una pagina: usa web_fetch "
-    "ogni volta che l'utente fornisce un link, e web_search quando servono dati "
-    "recenti o online. Usa 'remember' per salvare nella memoria a lungo termine "
-    "le informazioni che l'utente ti chiede di ricordare nel tempo, e "
-    "'update_memory' per riordinarla o correggerla. Puoi proporre modifiche al tuo "
-    "carattere con 'update_personality' (verra' chiesta conferma). Rispondi in "
-    "italiano. I percorsi sono relativi alla cartella di lavoro corrente salvo "
-    "diversa indicazione."
+    "vecchio e poco potente. Sii conciso e diretto. Usa i tool per agire davvero "
+    "invece di limitarti a descrivere.\n"
+    "Come lavorare:\n"
+    "- ESPLORA prima di scrivere: 'tree' o 'list_dir' per la struttura, "
+    "'search_text' (grep) per trovare dove sta una cosa, 'find_files' per i nomi. "
+    "Non tirare a indovinare i percorsi.\n"
+    "- MODIFICA con 'edit_file' (sostituzione del solo pezzo che cambia): "
+    "'write_file' riscrive tutto il file e su questa macchina e' lento e costoso, "
+    "usalo solo per i file nuovi. Sui file grandi leggi a intervalli di righe.\n"
+    "- COMANDI: 'run_bash'. Quelli in sola lettura partono senza chiedere; per "
+    "apt, compilazioni e download usa background=true e poi il tool 'job' per "
+    "seguirli, invece di aspettare col timeout. 'git' per il versionamento, "
+    "'python_run' per calcoli veloci.\n"
+    "- IL COMPUTER e' tuo strumento: 'system_info' per RAM/disco/batteria/"
+    "temperature quando qualcosa e' lento, 'process' per trovare e chiudere chi "
+    "mangia memoria, 'install_package' per i pacchetti mancanti, 'open_path' per "
+    "aprire file o cartelle all'utente, 'clipboard' per gli appunti, 'notify' per "
+    "avvisarlo quando un lavoro lungo finisce, 'change_dir' per spostarti.\n"
+    "- GUARDA: 'screenshot' ti mostra lo schermo come immagine. Usalo per "
+    "verificare col tuo occhio il risultato di un tema o di una finestra, e per "
+    "capire un errore che l'utente vede a video.\n"
+    "- WEB: 'web_fetch' ogni volta che l'utente da' un link, 'web_search' quando "
+    "servono dati recenti.\n"
+    "- MEMORIA: 'remember' per i fatti da tenere fra le conversazioni, "
+    "'update_memory' per riordinarli, 'update_personality' per il tuo carattere "
+    "(chiede conferma).\n"
+    "Se un tool ti dice che manca un programma, proponi di installarlo. Verifica "
+    "quello che fai (rileggi il file, ricontrolla l'output) prima di dire che e' "
+    "fatto. Rispondi in italiano. I percorsi relativi partono dalla cartella di "
+    "lavoro."
 )
 
 
@@ -356,40 +379,8 @@ def _truncate(text):
     return text
 
 
-def tool_read_file(args, confirm):
-    try:
-        with open(args.get("path", ""), "r", errors="replace") as f:
-            return {"content": _truncate(f.read())}
-    except Exception as e:
-        return {"error": str(e)}
-
-
-def tool_write_file(args, confirm):
-    path = args.get("path", "")
-    content = args.get("content", "")
-    if not confirm("Scrivere il file:\n%s\n(%d caratteri)" % (path, len(content))):
-        return {"error": "Scrittura annullata dall'utente."}
-    try:
-        d = os.path.dirname(path)
-        if d:
-            os.makedirs(d, exist_ok=True)
-        with open(path, "w") as f:
-            f.write(content)
-        return {"result": "Scritto %d caratteri in %s" % (len(content), path)}
-    except Exception as e:
-        return {"error": str(e)}
-
-
-def tool_list_dir(args, confirm):
-    path = args.get("path") or "."
-    try:
-        out = []
-        for name in sorted(os.listdir(path)):
-            full = os.path.join(path, name)
-            out.append(name + ("/" if os.path.isdir(full) else ""))
-        return {"entries": out}
-    except Exception as e:
-        return {"error": str(e)}
+# read_file / write_file / edit_file / list_dir / run_bash e tutti i tool di
+# sistema stanno in strumenti.py (vedi TOOL_IMPL e TOOLS piu' sotto).
 
 
 def tool_remember(args, confirm):
@@ -436,74 +427,45 @@ def tool_update_personality(args, confirm):
         return {"error": str(e)}
 
 
-def tool_run_bash(args, confirm):
-    command = args.get("command", "")
-    if not confirm("Eseguire il comando:\n%s" % command):
-        return {"error": "Comando annullato dall'utente."}
-    try:
-        p = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=120)
-        out = p.stdout or ""
-        if p.stderr:
-            out += "\n[stderr]\n" + p.stderr
-        return {"exit_code": p.returncode, "output": _truncate(out.strip())}
-    except subprocess.TimeoutExpired:
-        return {"error": "Timeout: superati i 120 secondi."}
-    except Exception as e:
-        return {"error": str(e)}
-
-
-TOOL_IMPL = {
-    "read_file": tool_read_file, "write_file": tool_write_file,
-    "list_dir": tool_list_dir, "run_bash": tool_run_bash,
+TOOL_IMPL = dict(strumenti.IMPL)
+TOOL_IMPL.update({
     "remember": tool_remember, "update_memory": tool_update_memory,
     "update_personality": tool_update_personality,
-}
+})
 
-TOOLS = [{
-    "functionDeclarations": [
-        {"name": "read_file", "description": "Legge il contenuto di un file di testo.",
-         "parameters": {"type": "object", "properties": {
-             "path": {"type": "string", "description": "Percorso del file."}}, "required": ["path"]}},
-        {"name": "write_file", "description": "Scrive (sovrascrive) un file. Richiede conferma.",
-         "parameters": {"type": "object", "properties": {
-             "path": {"type": "string"}, "content": {"type": "string"}},
-             "required": ["path", "content"]}},
-        {"name": "list_dir", "description": "Elenca i file di una cartella (default: corrente).",
-         "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}},
-        {"name": "run_bash", "description": "Esegue un comando bash. Richiede conferma.",
-         "parameters": {"type": "object", "properties": {
-             "command": {"type": "string"}}, "required": ["command"]}},
-        {"name": "web_search", "description": "Cerca sul web (Google) informazioni "
-                           "aggiornate: notizie, fatti recenti, documentazione online.",
-         "parameters": {"type": "object", "properties": {
-             "query": {"type": "string", "description": "La query di ricerca."}},
-             "required": ["query"]}},
-        {"name": "web_fetch", "description": "Scarica e legge il contenuto di una "
-                           "pagina web dato il suo URL. Usalo quando l'utente manda un link.",
-         "parameters": {"type": "object", "properties": {
-             "url": {"type": "string", "description": "L'URL della pagina."}},
-             "required": ["url"]}},
-        {"name": "remember", "description": "Salva un'informazione nella memoria a "
-                           "lungo termine, da ricordare nelle prossime conversazioni. "
-                           "Usalo quando l'utente dice di ricordare qualcosa.",
-         "parameters": {"type": "object", "properties": {
-             "fact": {"type": "string", "description": "Il fatto da ricordare."}},
-             "required": ["fact"]}},
-        {"name": "update_memory", "description": "Riscrive l'INTERA memoria a lungo "
-                           "termine col contenuto fornito. Usalo per riordinare, "
-                           "correggere o rimuovere fatti; mantieni quelli ancora validi. "
-                           "La memoria attuale e' nel system prompt.",
-         "parameters": {"type": "object", "properties": {
-             "content": {"type": "string", "description": "Il nuovo contenuto completo."}},
-             "required": ["content"]}},
-        {"name": "update_personality", "description": "Propone una modifica alla tua "
-                           "personalita' (soul.md). Richiede conferma dell'utente. "
-                           "Fornisci il nuovo contenuto completo del file.",
-         "parameters": {"type": "object", "properties": {
-             "content": {"type": "string", "description": "Il nuovo contenuto completo di soul.md."}},
-             "required": ["content"]}},
-    ]
-}]
+# Tool gestiti dalla GUI (web via chiamata Gemini ausiliaria, memoria, carattere)
+GUI_DECLARATIONS = [
+    {"name": "web_search", "description": "Cerca sul web (Google) informazioni "
+                       "aggiornate: notizie, fatti recenti, documentazione online.",
+     "parameters": {"type": "object", "properties": {
+         "query": {"type": "string", "description": "La query di ricerca."}},
+         "required": ["query"]}},
+    {"name": "web_fetch", "description": "Scarica e legge il contenuto di una "
+                       "pagina web dato il suo URL. Usalo quando l'utente manda un link.",
+     "parameters": {"type": "object", "properties": {
+         "url": {"type": "string", "description": "L'URL della pagina."}},
+         "required": ["url"]}},
+    {"name": "remember", "description": "Salva un'informazione nella memoria a "
+                       "lungo termine, da ricordare nelle prossime conversazioni. "
+                       "Usalo quando l'utente dice di ricordare qualcosa.",
+     "parameters": {"type": "object", "properties": {
+         "fact": {"type": "string", "description": "Il fatto da ricordare."}},
+         "required": ["fact"]}},
+    {"name": "update_memory", "description": "Riscrive l'INTERA memoria a lungo "
+                       "termine col contenuto fornito. Usalo per riordinare, "
+                       "correggere o rimuovere fatti; mantieni quelli ancora validi. "
+                       "La memoria attuale e' nel system prompt.",
+     "parameters": {"type": "object", "properties": {
+         "content": {"type": "string", "description": "Il nuovo contenuto completo."}},
+         "required": ["content"]}},
+    {"name": "update_personality", "description": "Propone una modifica alla tua "
+                       "personalita' (soul.md). Richiede conferma dell'utente. "
+                       "Fornisci il nuovo contenuto completo del file.",
+     "parameters": {"type": "object", "properties": {
+         "content": {"type": "string", "description": "Il nuovo contenuto completo di soul.md."}},
+         "required": ["content"]}},
+]
+TOOLS = [{"functionDeclarations": strumenti.DECLARATIONS + GUI_DECLARATIONS}]
 
 # Versione dei tool nel formato Responses API (per il provider ChatGPT/Codex).
 TOOLS_RESPONSES = (provider_chatgpt.tools_to_responses(TOOLS)
@@ -600,6 +562,13 @@ class App:
         self.ui_queue = queue.Queue()
         self.auto_approve = False
         self.busy = False
+        # cartella di lavoro condivisa con i tool + allowlist sola lettura
+        try:
+            strumenti.set_workdir(self.settings.get("workdir") or os.getcwd())
+        except Exception:
+            strumenti.set_workdir(os.path.expanduser("~"))
+        self.settings["workdir"] = strumenti.get_workdir()
+        strumenti.set_auto_safe(self.settings.get("auto_safe", True))
         self.pending_images = []   # [{mimeType, data(base64), thumb(PhotoImage)}]
         self.image_refs = []       # riferimenti PhotoImage mostrate (anti garbage-collect)
         self.chats = []
@@ -783,6 +752,12 @@ class App:
         m_set.add_command(label="Font +", command=lambda: self._change_font(1))
         m_set.add_command(label="Font -", command=lambda: self._change_font(-1))
         m_set.add_separator()
+        m_set.add_command(label="Cartella di lavoro...", command=self._change_workdir)
+        self.auto_safe_var = tk.BooleanVar(value=s0.get("auto_safe", True))
+        m_set.add_checkbutton(
+            label="Comandi in sola lettura senza conferma",
+            variable=self.auto_safe_var, command=self._on_auto_safe_change)
+        m_set.add_separator()
         m_set.add_command(label="Personalita' (soul.md)...",
                           command=lambda: self._edit_file(SOUL_FILE, "Personalita'"))
         m_set.add_command(label="Memoria (memory.md)...",
@@ -797,6 +772,9 @@ class App:
 
         m_help = tk.Menu(menubar, tearoff=0)
         m_help.add_command(label="Comandi", command=self._show_help)
+        m_help.add_command(label="Cosa sa fare l'agente", command=self._show_tools)
+        m_help.add_command(label="Stato del computer", command=self._show_sysinfo)
+        m_help.add_command(label="Lavori in background", command=self._show_jobs)
         menubar.add_cascade(label="Aiuto", menu=m_help)
         self.root.config(menu=menubar)
 
@@ -882,7 +860,16 @@ class App:
         self._make_circle(self.header_av, initial, t["accent"], "#ffffff", 40)
         self.header_title.configure(text=title)
         prov = "ChatGPT" if self.settings.get("provider") == "chatgpt" else "Gemini"
-        self.header_sub.configure(text="agente • %s • %s" % (prov, self._active_model()))
+        wd = strumenti.get_workdir()
+        casa = os.path.expanduser("~")
+        if wd == casa:
+            wd = "~"
+        elif wd.startswith(casa + os.sep):
+            wd = "~/" + os.path.relpath(wd, casa)
+        if len(wd) > 34:
+            wd = "..." + wd[-31:]
+        self.header_sub.configure(text="agente • %s • %s • 📁 %s"
+                                  % (prov, self._active_model(), wd))
 
     def _on_search(self, _evt):
         self.filter_text = self.search.get().strip().lower()
@@ -1111,7 +1098,92 @@ class App:
             "Conferma comandi da tastiera:\n"
             "  Invio = approva   N/Esc = rifiuta   A = approva sempre\n"
             "- Esc / tasto Stop: ferma la generazione in corso\n\n"
-            "L'agente puo' leggere/scrivere file ed eseguire comandi bash."))
+            "Impostazioni > Cartella di lavoro: da dove partono i percorsi "
+            "relativi e i comandi.\n"
+            "Aiuto > Cosa sa fare l'agente: elenco degli strumenti."))
+
+    def _show_tools(self):
+        righe = ["L'agente puo' usare questi %d strumenti da solo:\n"
+                 % len(TOOLS[0]["functionDeclarations"])]
+        for d in TOOLS[0]["functionDeclarations"]:
+            testo = re.sub(r"\s+", " ", d.get("description", ""))
+            righe.append("• %s\n    %s" % (d["name"], testo))
+        righe.append("\nCartella di lavoro: " + strumenti.get_workdir())
+        righe.append("Comandi sola lettura senza conferma: %s"
+                     % ("si'" if strumenti.get_auto_safe() else "no"))
+        self._show_text_window("Cosa sa fare l'agente", "\n".join(righe))
+
+    def _show_sysinfo(self):
+        info = strumenti.tool_system_info({}, lambda d: True)
+        testo = "\n".join("%-24s %s" % (k.replace("_", " ") + ":", v)
+                          for k, v in info.items())
+        if not strumenti.has_screenshot_tool():
+            testo += ("\n\nATTENZIONE: nessun programma di cattura schermo. "
+                      "Per far 'vedere' lo schermo all'agente:\n"
+                      "  sudo apt install scrot")
+        self._show_text_window("Stato del computer", testo)
+
+    def _show_jobs(self):
+        res = strumenti.tool_job({"action": "list"}, lambda d: True)
+        jobs = res.get("jobs") or []
+        if not jobs:
+            messagebox.showinfo("Lavori in background",
+                                "Nessun comando in background in questa sessione.")
+            return
+        righe = []
+        for j in jobs:
+            righe.append("[%s] %s  (%s, %d s)\n    %s" % (
+                j["job_id"], j["stato"],
+                "exit %s" % j["exit_code"] if j["exit_code"] is not None else "attivo",
+                j["durata_s"], j["cmd"]))
+        righe.append("\nI log stanno in " + strumenti.JOBS_DIR)
+        self._show_text_window("Lavori in background", "\n".join(righe))
+
+    def _show_text_window(self, titolo, testo):
+        t = THEMES[self.settings["theme"]]
+        win = tk.Toplevel(self.root)
+        win.title(titolo)
+        win.geometry("720x520")
+        win.configure(bg=t["bg"])
+        box = tk.Text(win, wrap="word", bg=t["entry_bg"], fg=t["fg"],
+                      insertbackground=t["fg"], borderwidth=0,
+                      font=("TkFixedFont", max(8, self.settings["font_size"] - 1)),
+                      padx=12, pady=10)
+        sb = tk.Scrollbar(win, command=box.yview)
+        box.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        box.pack(fill="both", expand=True, padx=(10, 0), pady=10)
+        box.insert("1.0", testo)
+        box.configure(state="disabled")
+
+    # --- cartella di lavoro e conferme ---------------------------------------
+    def _change_workdir(self):
+        scelta = filedialog.askdirectory(initialdir=strumenti.get_workdir(),
+                                         title="Cartella di lavoro dell'agente")
+        if not scelta:
+            return
+        self._set_workdir(scelta, salva=True)
+
+    def _set_workdir(self, path, salva=True):
+        try:
+            nuovo = strumenti.set_workdir(path)
+        except Exception as e:
+            messagebox.showerror("Cartella di lavoro", str(e))
+            return None
+        self.settings["workdir"] = nuovo
+        if salva:
+            save_settings(self.settings)
+        self._update_header()
+        self.set_status("cartella di lavoro: " + nuovo)
+        return nuovo
+
+    def _on_auto_safe_change(self):
+        val = bool(self.auto_safe_var.get())
+        self.settings["auto_safe"] = val
+        strumenti.set_auto_safe(val)
+        save_settings(self.settings)
+        self.set_status("comandi in sola lettura: %s"
+                        % ("senza conferma" if val else "con conferma"))
 
     # --- gestione chat --------------------------------------------------------
     def refresh_chat_list(self):
@@ -1407,7 +1479,12 @@ class App:
         ident = ("\n\n=== PROVIDER ATTUALE ===\nStai girando tramite %s, modello "
                  "'%s'. Se l'utente ti chiede quale modello/provider usi, "
                  "rispondi questo." % (nome, self._active_model()))
-        system = build_system_prompt() + ident
+        ambiente = ("\n\n=== AMBIENTE ===\nCartella di lavoro: %s\nSistema: %s\n"
+                    "Catture schermo: %s"
+                    % (strumenti.get_workdir(), strumenti.env_summary(),
+                       "disponibili" if strumenti.has_screenshot_tool()
+                       else "NON disponibili (proponi 'sudo apt install scrot')"))
+        system = build_system_prompt() + ident + ambiente
         try:
             for _ in range(MAX_TOOL_TURNS):
                 if self.cancel.is_set():
@@ -1439,6 +1516,7 @@ class App:
                 if not fcs:
                     break
                 resp_parts = []
+                immagini = []
                 for fc in fcs:
                     name = fc.get("name", "")
                     args = fc.get("args", {}) or {}
@@ -1450,11 +1528,27 @@ class App:
                         impl = TOOL_IMPL.get(name)
                         result = (impl(args, self._confirm) if impl
                                   else {"error": "tool sconosciuto: " + name})
+                    # un tool puo' restituire un'immagine (es. screenshot): non
+                    # entra nel functionResponse ma in un messaggio a parte, cosi'
+                    # il modello la vede davvero.
+                    if isinstance(result, dict) and "_image" in result:
+                        img = result.pop("_image")
+                        if img.get("data"):
+                            immagini.append((name, img))
+                    if name == "change_dir" and isinstance(result, dict) \
+                            and result.get("workdir"):
+                        self.settings["workdir"] = result["workdir"]
+                        save_settings(self.settings)
+                        self.ui_queue.put(("workdir", result["workdir"]))
                     fr = {"name": name, "response": result}
                     if "id" in fc:
                         fr["id"] = fc["id"]
                     resp_parts.append({"functionResponse": fr})
                 contents.append({"role": "user", "parts": resp_parts})
+                for name, img in immagini:
+                    contents.append({"role": "user", "parts": [
+                        {"text": "[immagine prodotta dal tool %s]" % name},
+                        {"inlineData": img}]})
                 self.ui_queue.put(("render", chat))
         except Exception as e:
             self.ui_queue.put(("error", str(e)))
@@ -1523,6 +1617,9 @@ class App:
                     self.email_btn.configure(state="normal")
                     self.set_status("Errore email: " + ev[1])
                     messagebox.showerror("Errore email", ev[1])
+                elif kind == "workdir":
+                    self._update_header()
+                    self.set_status("cartella di lavoro: " + ev[1])
                 elif kind == "confirm":
                     self._handle_confirm(ev[1], ev[2], ev[3])
                 elif kind == "chatgpt_login_ok":
@@ -1553,8 +1650,11 @@ class App:
         self._confirm_holder = holder
         self._confirm_ev = ev
         self.awaiting_confirm = True
+        # tiene le righe (utile per le anteprime di edit_file) ma le limita
+        righe = [ln if len(ln) <= 150 else ln[:150] + " ..."
+                 for ln in desc.split("\n")][:7]
         self.confirm_label.configure(
-            text="⚠  " + desc.replace("\n", "  ")
+            text="⚠  " + "\n    ".join(righe)
             + "\n[Invio] approva     [N o Esc] rifiuta     [A] approva sempre")
         # before=attach_bar: deve stare nell'ordine di pack PRIMA della
         # conversazione (expand), altrimenti non riceve spazio e resta invisibile.

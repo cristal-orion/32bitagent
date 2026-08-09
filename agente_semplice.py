@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-agente.py - Mini agente di coding da terminale per macchine deboli/32-bit.
+agente_semplice.py - Mini agente di coding da terminale per macchine deboli/32-bit.
 
 - Solo libreria standard di Python (urllib, json, subprocess). Nessun pip.
 - Parla con l'API Gemini di Google (generateContent + function calling).
-- Tool: read_file, write_file, list_dir, run_bash (con conferma).
+- Tool condivisi con la GUI (strumenti.py): file, ricerca, comandi anche in
+  background, stato del sistema, processi, apt... I comandi in sola lettura
+  partono senza chiedere, gli altri chiedono conferma.
 
 Uso:
     export GEMINI_API_KEY="la_tua_chiave"      # oppure ~/.config/agente/api_key
     python3 agente.py
+
+Comandi della REPL: /reset  /cd <cartella>  /strumenti  /info  /lavori
+                    /conferme  /exit
 
 Compatibile con Python 3.7+ (testato su 3.12). Footprint minimo: ideale per
 Atom/2GB a 32 bit. Tutto il lavoro pesante e' sui server di Google.
@@ -22,6 +27,8 @@ import ssl
 import subprocess
 import urllib.request
 import urllib.error
+
+import strumenti   # tool condivisi con la versione grafica
 
 # ----------------------------------------------------------------------------
 # Configurazione
@@ -40,10 +47,18 @@ MAX_OUTPUT_CHARS = 20000   # tronca output enormi (file/comandi) per non saturar
 
 SYSTEM_PROMPT = (
     "Sei un assistente di coding che lavora da terminale su un computer Linux "
-    "vecchio e poco potente. Sii conciso e diretto. Usa i tool a disposizione "
-    "per leggere/scrivere file ed eseguire comandi quando serve, invece di "
-    "limitarti a descrivere cosa fare. Rispondi in italiano. I percorsi sono "
-    "relativi alla cartella di lavoro corrente salvo diversa indicazione."
+    "vecchio e poco potente. Sii conciso e diretto. Usa i tool per agire davvero "
+    "invece di descrivere.\n"
+    "- Esplora prima di scrivere: 'tree'/'list_dir' per la struttura, "
+    "'search_text' per trovare le cose, 'find_files' per i nomi.\n"
+    "- Modifica con 'edit_file' (sostituisce solo il pezzo che cambia): "
+    "'write_file' riscrive tutto ed e' lento su questa macchina.\n"
+    "- Comandi lunghi (apt, compilazioni, download): 'run_bash' con "
+    "background=true e poi il tool 'job' per seguirli.\n"
+    "- Il computer e' tuo strumento: 'system_info', 'process', "
+    "'install_package', 'open_path', 'notify', 'change_dir'.\n"
+    "Verifica quello che fai prima di dire che e' fatto. Rispondi in italiano. "
+    "I percorsi relativi partono dalla cartella di lavoro."
 )
 
 # stato globale per le conferme: se l'utente sceglie "sempre", non chiede piu'
@@ -80,56 +95,7 @@ def first_run_help():
 # Definizione dei tool (function declarations per Gemini)
 # ----------------------------------------------------------------------------
 
-TOOLS = [{
-    "functionDeclarations": [
-        {
-            "name": "read_file",
-            "description": "Legge e restituisce il contenuto di un file di testo.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Percorso del file."}
-                },
-                "required": ["path"],
-            },
-        },
-        {
-            "name": "write_file",
-            "description": "Scrive (sovrascrive) un file di testo con il contenuto dato. "
-                           "Crea le cartelle mancanti. Richiede conferma utente.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Percorso del file."},
-                    "content": {"type": "string", "description": "Contenuto completo da scrivere."},
-                },
-                "required": ["path", "content"],
-            },
-        },
-        {
-            "name": "list_dir",
-            "description": "Elenca i file e le cartelle in un percorso (default: cartella corrente).",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Percorso della cartella."}
-                },
-            },
-        },
-        {
-            "name": "run_bash",
-            "description": "Esegue un comando bash e restituisce stdout/stderr. "
-                           "Richiede conferma utente.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string", "description": "Il comando da eseguire."}
-                },
-                "required": ["command"],
-            },
-        },
-    ]
-}]
+TOOLS = [{"functionDeclarations": strumenti.DECLARATIONS}]
 
 
 # ----------------------------------------------------------------------------
@@ -156,74 +122,10 @@ def confirm(action_desc):
 # ----------------------------------------------------------------------------
 
 def truncate(text):
-    if len(text) > MAX_OUTPUT_CHARS:
-        return text[:MAX_OUTPUT_CHARS] + "\n...[output troncato]"
-    return text
+    return strumenti.truncate(text, MAX_OUTPUT_CHARS)
 
 
-def tool_read_file(args):
-    path = args.get("path", "")
-    try:
-        with open(path, "r", errors="replace") as f:
-            return {"content": truncate(f.read())}
-    except Exception as e:
-        return {"error": str(e)}
-
-
-def tool_write_file(args):
-    path = args.get("path", "")
-    content = args.get("content", "")
-    if not confirm("scrivere il file '%s' (%d caratteri)" % (path, len(content))):
-        return {"error": "Scrittura annullata dall'utente."}
-    try:
-        d = os.path.dirname(path)
-        if d:
-            os.makedirs(d, exist_ok=True)
-        with open(path, "w") as f:
-            f.write(content)
-        return {"result": "Scritto %d caratteri in %s" % (len(content), path)}
-    except Exception as e:
-        return {"error": str(e)}
-
-
-def tool_list_dir(args):
-    path = args.get("path") or "."
-    try:
-        entries = []
-        for name in sorted(os.listdir(path)):
-            full = os.path.join(path, name)
-            entries.append(name + ("/" if os.path.isdir(full) else ""))
-        return {"entries": entries}
-    except Exception as e:
-        return {"error": str(e)}
-
-
-def tool_run_bash(args):
-    command = args.get("command", "")
-    if not confirm("eseguire il comando: " + command):
-        return {"error": "Comando annullato dall'utente."}
-    try:
-        p = subprocess.run(
-            command, shell=True, capture_output=True, text=True, timeout=120
-        )
-        out = ""
-        if p.stdout:
-            out += p.stdout
-        if p.stderr:
-            out += "\n[stderr]\n" + p.stderr
-        return {"exit_code": p.returncode, "output": truncate(out.strip())}
-    except subprocess.TimeoutExpired:
-        return {"error": "Timeout: il comando ha superato i 120 secondi."}
-    except Exception as e:
-        return {"error": str(e)}
-
-
-TOOL_IMPL = {
-    "read_file": tool_read_file,
-    "write_file": tool_write_file,
-    "list_dir": tool_list_dir,
-    "run_bash": tool_run_bash,
-}
+TOOL_IMPL = strumenti.IMPL
 
 
 # ----------------------------------------------------------------------------
@@ -298,6 +200,7 @@ def agent_turn(api_key, contents):
 
         # esegui i tool e raccogli le risposte
         response_parts = []
+        immagini = []
         for fc in function_calls:
             name = fc.get("name", "")
             fargs = fc.get("args", {}) or {}
@@ -306,13 +209,23 @@ def agent_turn(api_key, contents):
             if impl is None:
                 result = {"error": "tool sconosciuto: " + name}
             else:
-                result = impl(fargs)
+                result = impl(fargs, confirm)
+            # un tool puo' restituire un'immagine (screenshot): va in un
+            # messaggio a parte, non dentro il functionResponse
+            if isinstance(result, dict) and "_image" in result:
+                img = result.pop("_image")
+                if img.get("data"):
+                    immagini.append((name, img))
             fr = {"name": name, "response": result}
             if "id" in fc:                 # Gemini 3 richiede di rimappare l'id
                 fr["id"] = fc["id"]
             response_parts.append({"functionResponse": fr})
 
         contents.append({"role": "user", "parts": response_parts})
+        for name, img in immagini:
+            contents.append({"role": "user", "parts": [
+                {"text": "[immagine prodotta dal tool %s]" % name},
+                {"inlineData": img}]})
 
     print("(raggiunto il limite di passaggi tool; mi fermo)")
 
@@ -324,7 +237,9 @@ def main():
         sys.exit(1)
 
     print("== agente (%s) ==" % MODEL)
-    print("Scrivi un messaggio. Comandi: /reset per pulire, /exit per uscire.\n")
+    print("Cartella di lavoro: %s" % strumenti.get_workdir())
+    print("Comandi: /reset azzera, /cd <cartella>, /strumenti, /info, /lavori, "
+          "/conferme, /exit\n")
 
     contents = []
     while True:
@@ -340,6 +255,33 @@ def main():
         if user == "/reset":
             contents = []
             print("(conversazione azzerata)")
+            continue
+        if user.startswith("/cd"):
+            arg = user[3:].strip() or "~"
+            try:
+                print("cartella di lavoro:", strumenti.set_workdir(arg))
+            except Exception as e:
+                print("errore:", e)
+            continue
+        if user == "/strumenti":
+            print(strumenti.describe())
+            continue
+        if user == "/info":
+            for k, v in strumenti.tool_system_info({}, confirm).items():
+                print("  %-24s %s" % (k.replace("_", " ") + ":", v))
+            continue
+        if user == "/lavori":
+            jobs = strumenti.tool_job({"action": "list"}, confirm).get("jobs") or []
+            if not jobs:
+                print("(nessun lavoro in background)")
+            for j in jobs:
+                print("  [%s] %-9s %4d s  %s" % (j["job_id"], j["stato"],
+                                                 j["durata_s"], j["cmd"]))
+            continue
+        if user == "/conferme":
+            strumenti.set_auto_safe(not strumenti.get_auto_safe())
+            print("comandi in sola lettura: %s" % (
+                "senza conferma" if strumenti.get_auto_safe() else "con conferma"))
             continue
 
         contents.append({"role": "user", "parts": [{"text": user}]})

@@ -22,10 +22,15 @@ A.messagebox.showinfo = lambda *a, **k: None
 A.messagebox.showwarning = lambda *a, **k: None
 A.messagebox.askyesno = lambda *a, **k: False
 
-# rete simulata: prima risposta chiede un tool, seconda risponde testo
+# rete simulata: NEXT contiene le risposte scriptate, poi si chiude con testo
 STEP = {"n": 0}
+NEXT = []
+SYSTEMS = []
 def fake_call(api_key, contents, model, thinking="Bilanciato", system=None):
     STEP["n"] += 1
+    SYSTEMS.append(system or "")
+    if NEXT:
+        return NEXT.pop(0)
     if STEP["n"] == 1:
         return {"candidates": [{"content": {"role": "model", "parts": [
             {"functionCall": {"name": "list_dir", "args": {"path": "."}}}]}}]}
@@ -142,6 +147,76 @@ def main():
 
     assert app._confirm("test") is True
     print("[ok] conferma tool (auto-approve)")
+
+    # --- nuovi strumenti: registro, workdir, allowlist ----------------------
+    decl = A.TOOLS[0]["functionDeclarations"]
+    nomi = {d["name"] for d in decl}
+    for atteso in ("edit_file", "search_text", "find_files", "tree", "job",
+                   "system_info", "screenshot", "process", "install_package",
+                   "clipboard", "notify", "open_path", "change_dir", "git",
+                   "python_run", "web_search", "remember"):
+        assert atteso in nomi, "manca la dichiarazione di " + atteso
+    # web_search/web_fetch li serve direttamente _worker (chiamata Gemini ausiliaria)
+    assert nomi - {"web_search", "web_fetch"} == set(A.TOOL_IMPL), \
+        nomi ^ set(A.TOOL_IMPL)
+    print("[ok] %d strumenti dichiarati e implementati" % len(decl))
+
+    lavoro = os.path.join(os.environ["HOME"], "cartella-di-lavoro")
+    os.makedirs(lavoro, exist_ok=True)
+    assert app._set_workdir(lavoro) == lavoro
+    assert A.strumenti.get_workdir() == lavoro
+    assert A.load_settings()["workdir"] == lavoro
+    assert "cartella-di-lavoro" in app.header_sub.cget("text")
+    print("[ok] cartella di lavoro impostata e mostrata nell'header")
+
+    app.auto_safe_var.set(False); app._on_auto_safe_change(); pump(root)
+    assert A.strumenti.get_auto_safe() is False
+    app.auto_safe_var.set(True); app._on_auto_safe_change(); pump(root)
+    assert A.strumenti.get_auto_safe() is True
+    print("[ok] interruttore conferme sola-lettura")
+
+    # --- un tool che restituisce un'immagine (screenshot) la fa vedere ------
+    PNG2x3 = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAYAAABS3WWCAAAAFUlEQVR4nGP8z8DAwMDAxAADEA"
+        "YAKlkCB4Uv1kEAAAAASUVORK5CYII=")
+    A.strumenti._capture_screen = lambda tmp_png, delay: (
+        open(tmp_png, "wb").write(PNG2x3), "finto")[1]
+    NEXT[:] = [
+        {"candidates": [{"content": {"role": "model", "parts": [
+            {"functionCall": {"name": "screenshot", "args": {"reason": "test"}}}]}}]},
+        {"candidates": [{"content": {"role": "model", "parts": [
+            {"text": "Vedo lo schermo: sfondo scuro."}]}}]},
+    ]
+    app.new_chat(); pump(root)
+    app.input.insert("1.0", "guarda lo schermo")
+    app.send()
+    for _ in range(120):
+        pump(root, 5)
+        time.sleep(0.05)
+        if not app.busy:
+            break
+    assert not app.busy, "il turno screenshot non si e' concluso"
+    parti = [p for c in app.current["contents"] for p in c.get("parts", [])]
+    fr = [p["functionResponse"]["response"] for p in parti if "functionResponse" in p]
+    assert fr and "_image" not in fr[0], "l'immagine non va nel functionResponse"
+    inline = [p for p in parti if "inlineData" in p]
+    assert len(inline) == 1, "l'immagine del tool non e' stata aggiunta alla chat"
+    assert inline[0]["inlineData"]["data"], inline
+    app.render_conversation(); pump(root)
+    print("[ok] screenshot: immagine passata al modello e mostrata a video")
+
+    # il system prompt deve descrivere ambiente e cartella di lavoro
+    assert SYSTEMS and "AMBIENTE" in SYSTEMS[-1] and lavoro in SYSTEMS[-1]
+    print("[ok] system prompt con ambiente e cartella di lavoro")
+
+    # --- finestre informative -----------------------------------------------
+    for f in (app._show_tools, app._show_sysinfo, app._show_jobs):
+        f(); pump(root)
+    for w in root.winfo_children():
+        if isinstance(w, tk.Toplevel):
+            w.destroy()
+    pump(root)
+    print("[ok] finestre Aiuto (strumenti, stato PC, lavori)")
 
     # ricarica store da disco: verifica persistenza
     chats = app.store.list()
