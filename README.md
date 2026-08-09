@@ -22,10 +22,16 @@ di dipendenze native. Footprint minimo: ideale per un Atom/2 GB.
 - 🧠 **Personalità** (`soul.md`) e **memoria a lungo termine** (`memory.md`)
   editabili; l'agente può aggiornare la memoria da solo e proporre modifiche al
   proprio carattere (con conferma).
-- 🎚️ Selettore del **livello di ragionamento** (thinking budget di Gemini / `reasoning.effort` di Codex).
+- 🎚️ Selettore del **livello di ragionamento** (thinking budget di Gemini /
+  `reasoning.effort` di Codex, adattato a quelli che il modello supporta).
 - 🔁 **Due provider** a scelta: **Gemini** (chiave API a consumo) oppure il tuo
   **abbonamento ChatGPT** (Plus/Pro) via OAuth Codex — vedi sotto.
+- 🏷️ **Elenco modelli non cablato**: quello di ChatGPT si chiede al backend
+  (con cache), e puoi sempre **scrivere a mano il codice** di un modello nuovo.
+  L'header mostra il modello che il backend dice di aver usato *davvero*.
 - ⌨️ Conferma comandi e stop generazione **da tastiera** (Invio / N / Esc).
+- 🖱️ Scorrimento con **rotella e due dita sul touchpad**, PageUp/PageDown e
+  Ctrl+Home/Fine.
 - 🖥️ Versione **da terminale** di fallback (`agente.py`) se Tkinter non è disponibile.
 
 ## Cosa sa fare l'agente (strumenti)
@@ -88,6 +94,33 @@ con fallback automatico a 1457 (utile se 1455 è occupata, es. da browseros).
 > Nota ToS: gli endpoint `chatgpt.com/backend-api/codex/*` sono API private di
 > OpenAI — uso personale, non commerciale; possono cambiare senza preavviso.
 
+## Modelli: elenco sempre aggiornato, niente codici cablati
+
+I nomi dei modelli cambiano spesso (ieri `gpt-5.5`, oggi `gpt-5.6-sol` /
+`-terra` / `-luna`). Perciò l'elenco **non è scritto nel codice**:
+
+- viene **chiesto al backend** di ChatGPT e salvato in
+  `~/.config/agente/codex-models.json`, con nome, descrizione, livelli di
+  ragionamento supportati e finestra di contesto;
+- si aggiorna da sé una volta al giorno, o subito con *Impostazioni → Modello e
+  provider → Aggiorna elenco modelli ChatGPT*;
+- dal terminale: `python3 provider_chatgpt.py models --aggiorna`;
+- se esce un modello che il programma ancora non conosce, usa
+  *→ + altro modello (scrivi il codice)…*: resta salvato nell'elenco. Vale anche
+  per Gemini, che non ha un endpoint di listing usabile.
+
+Se un codice non è più accettato, l'errore dice quali sono quelli validi adesso.
+Il livello di ragionamento (Veloce/Bilanciato/Profondo) viene tradotto
+nell'effort supportato da *quel* modello, scendendo al più vicino invece di far
+fallire la chiamata.
+
+**Quale modello sto usando?** *Impostazioni → Modello e provider → Modello in
+uso: dettagli…* mostra il modello impostato, quello che il backend ha
+**riportato** (campo `modelVersion`, la verità), l'effort inviato e da dove
+viene l'elenco. Lo stesso dato entra nel prompt di sistema a ogni chiamata, così
+l'agente non tira a indovinare quando gli chiedi chi è; se differisce,
+l'header lo mostra come `impostato → reale`.
+
 ## Requisiti
 - Python 3.7+
 - `python3-tk` (GUI) e `xclip` (appunti e incolla degli screenshot):
@@ -142,9 +175,18 @@ python3 agente.py
 | `_test_provider.py` | Test headless del provider ChatGPT (`python3 _test_provider.py`) |
 | `prompt-tema-q4os.txt` | Prompt di esempio per generare temi colore Q4OS/TDE |
 
+## Leggere e scorrere la chat
+La conversazione si scorre con la **rotella del mouse** e con **due dita sul
+touchpad**, con la barra a destra, e da tastiera con **PageUp/PageDown** e
+**Ctrl+Home / Ctrl+Fine** (funzionano anche mentre stai scrivendo). Se il
+puntatore è su un bordo o sulla barra di stato, la rotella muove comunque la
+conversazione. Il testo troppo piccolo si ingrandisce con *Impostazioni → Font +*.
+
 ## Dove sono i dati
 Tutto in `~/.config/agente/`: chiave API, chat (`chats/`), impostazioni,
-`soul.md` (personalità) e `memory.md` (memoria). Per un backup, copia quella cartella.
+`soul.md` (personalità), `memory.md` (memoria) e `codex-models.json` (cache
+dell'elenco modelli). I log dei lavori in background stanno in
+`~/.cache/agente/jobs/`. Per un backup, copia `~/.config/agente/`.
 
 ## Licenza
 MIT.

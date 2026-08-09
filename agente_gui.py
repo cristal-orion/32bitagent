@@ -40,7 +40,7 @@ import email
 from email.header import decode_header
 
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, simpledialog
 
 import strumenti            # tool: file, ricerca, sistema, lavori in background
 
@@ -72,18 +72,27 @@ DEFAULT_SOUL = (
     "Questo file definisce il mio carattere: modificalo come vuoi.\n"
 )
 
+# Elenco Gemini: non c'e' un endpoint di listing usabile senza chiave, quindi
+# resta un elenco noto + i modelli che l'utente aggiunge a mano (custom_models).
+MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro", "gemini-3.5-flash"]
+# Elenco ChatGPT: CHIESTO AL BACKEND (provider_chatgpt.get_models(), con cache in
+# ~/.config/agente/codex-models.json). Questo serve solo se il provider manca.
+CODEX_MODELS_FALLBACK = ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5"]
+DEFAULT_CODEX_MODEL = (provider_chatgpt.DEFAULT_MODEL if provider_chatgpt
+                       else CODEX_MODELS_FALLBACK[0])
+
 DEFAULT_SETTINGS = {
     "model": "gemini-2.5-flash",
     "theme": "aero",
     "font_size": 11,
     "thinking": "Bilanciato",
     "provider": "gemini",        # "gemini" | "chatgpt"
-    "codex_model": "gpt-5.5",    # modello usato col provider ChatGPT
+    "codex_model": DEFAULT_CODEX_MODEL,   # modello usato col provider ChatGPT
+    # modelli aggiunti a mano dall'utente quando escono nuovi codici
+    "custom_models": {"gemini": [], "chatgpt": []},
     "workdir": "",               # cartella di lavoro ("" = quella di avvio)
     "auto_safe": True,           # comandi in sola lettura senza conferma
 }
-MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro", "gemini-3.5-flash"]
-CODEX_MODELS = ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini"]
 
 # Livello di ragionamento -> thinkingBudget di Gemini (token di pensiero).
 # 0 = niente ragionamento (piu' veloce/economico), -1 = dinamico (decide il modello).
@@ -562,6 +571,9 @@ class App:
         self.ui_queue = queue.Queue()
         self.auto_approve = False
         self.busy = False
+        # modello che il backend dice di aver usato davvero (campo modelVersion)
+        self.last_real_model = None
+        self._codex_list_origin = "?"
         # cartella di lavoro condivisa con i tool + allowlist sola lettura
         try:
             strumenti.set_workdir(self.settings.get("workdir") or os.getcwd())
@@ -705,11 +717,15 @@ class App:
         conv_frame.pack(side="top", fill="both", expand=True)
         self.conv = tk.Text(conv_frame, wrap="word", state="disabled", width=10,
                             padx=16, pady=12, borderwidth=0, highlightthickness=0)
-        sb = tk.Scrollbar(conv_frame, command=self.conv.yview)
+        # barra un po' piu' larga: piu' facile da agguantare sullo schermo piccolo
+        sb = tk.Scrollbar(conv_frame, command=self.conv.yview, width=16)
         self.conv.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         self.conv.pack(side="left", fill="both", expand=True)
+        self.conv_sb = sb
         self.right = right
+
+        self._bind_scrolling()
 
         # impacchetta: sidebar a sinistra, conversazione a riempire il resto
         side.pack(side="left", fill="y")
@@ -730,19 +746,11 @@ class App:
         s0 = load_settings()
         self.provider_var = tk.StringVar(value=s0.get("provider", "gemini"))
         self.model_var = tk.StringVar(value=s0.get("model"))
-        self.codex_model_var = tk.StringVar(value=s0.get("codex_model", "gpt-5.5"))
+        self.codex_model_var = tk.StringVar(value=(s0.get("codex_model") or DEFAULT_CODEX_MODEL))
         self.model_pick = tk.StringVar(value=self._current_pick())
-        m_model = tk.Menu(m_set, tearoff=0)
-        m_model.add_command(label="— Gemini (chiave API) —", state="disabled")
-        for mod in MODELS:
-            m_model.add_radiobutton(label="   " + mod, variable=self.model_pick,
-                                    value="gemini::" + mod, command=self._on_model_pick)
-        m_model.add_separator()
-        m_model.add_command(label="— ChatGPT (abbonamento) —", state="disabled")
-        for mod in CODEX_MODELS:
-            m_model.add_radiobutton(label="   " + mod, variable=self.model_pick,
-                                    value="chatgpt::" + mod, command=self._on_model_pick)
-        m_set.add_cascade(label="Modello e provider", menu=m_model)
+        self.m_model = tk.Menu(m_set, tearoff=0)
+        m_set.add_cascade(label="Modello e provider", menu=self.m_model)
+        self._rebuild_model_menu()
         m_theme = tk.Menu(m_set, tearoff=0)
         self.theme_var = tk.StringVar(value=load_settings().get("theme"))
         for th in ("aero", "scuro", "chiaro"):
@@ -777,6 +785,112 @@ class App:
         m_help.add_command(label="Lavori in background", command=self._show_jobs)
         menubar.add_cascade(label="Aiuto", menu=m_help)
         self.root.config(menu=menubar)
+
+    # --- scorrimento con rotella e touchpad ----------------------------------
+    # Tk 8.6 su X11 riceve la rotella come Button-4/5 e ha un suo binding di
+    # classe che scorre "50 pixel": con le bolle di testo si muove pochissimo, e
+    # con lo scorrimento a due dita del touchpad (XWayland/TDE) l'evento a volte
+    # finisce su un altro widget. Quindi: binding espliciti sui widget che
+    # scorrono + una rete di sicurezza su tutta la finestra che muove comunque
+    # quello sotto il puntatore.
+    WHEEL_UNITS = 3          # righe per scatto: 3 e' il compromesso solito
+
+    def _bind_scrolling(self):
+        for w in (self.conv, self.chat_list):
+            self._bind_wheel(w)
+        for seq in ("<Button-4>", "<Button-5>", "<MouseWheel>"):
+            self.root.bind_all(seq, self._on_wheel_anywhere, add="+")
+        # tastiera: pagina su/giu' e inizio/fine, utili anche mentre si scrive
+        self.root.bind("<Prior>", lambda e: self._scroll_conv(-1, "pages"))
+        self.root.bind("<Next>", lambda e: self._scroll_conv(1, "pages"))
+        self.root.bind("<Control-Home>", lambda e: self._scroll_conv_to("1.0"))
+        self.root.bind("<Control-End>", lambda e: self._scroll_conv_to("end"))
+        self.root.bind("<Control-Prior>", lambda e: self._scroll_conv_to("1.0"))
+        self.root.bind("<Control-Next>", lambda e: self._scroll_conv_to("end"))
+
+    def _bind_wheel(self, widget):
+        """Aggiunge lo scorrimento a rotella/touchpad a un widget scorrevole."""
+        for seq in ("<Button-4>", "<Button-5>", "<MouseWheel>"):
+            widget.bind(seq, self._on_wheel, add="+")
+
+    def _wheel_steps(self, event):
+        """Scatti (negativi = verso l'alto) a partire dall'evento, qualunque sia
+        la convenzione: Button-4/5 su X11, delta su Windows/macOS/Tk 8.7."""
+        num = getattr(event, "num", 0)
+        if num == 4:
+            return -self.WHEEL_UNITS
+        if num == 5:
+            return self.WHEEL_UNITS
+        delta = getattr(event, "delta", 0) or 0
+        if not delta:
+            return 0
+        if abs(delta) >= 120:               # Windows: 120 per scatto
+            return -int(delta / 120) * self.WHEEL_UNITS
+        return -delta                        # macOS / scorrimento fluido
+
+    def _on_wheel(self, event):
+        passi = self._wheel_steps(event)
+        if not passi:
+            return None
+        try:
+            event.widget.yview_scroll(passi, "units")
+        except Exception:
+            return None
+        return "break"      # cosi' non parte anche il binding di classe
+
+    def _on_wheel_anywhere(self, event):
+        """Rete di sicurezza: se l'evento non e' arrivato al widget giusto,
+        scorro comunque quello che sta sotto il puntatore."""
+        try:
+            sotto = self.root.winfo_containing(event.x_root, event.y_root)
+        except Exception:
+            sotto = None
+        if sotto is None:
+            return None
+        try:
+            if sotto.winfo_toplevel() is not self.root:
+                return None     # finestra secondaria: se l'ha, ha il suo binding
+        except Exception:
+            return None
+        bersaglio = None
+        w = sotto
+        for _ in range(6):                   # risalgo qualche livello di parent
+            if w is None:
+                break
+            if w in (self.conv, self.chat_list):
+                bersaglio = w
+                break
+            if w is self.input:
+                return None                  # sull'input lascio fare a Tk
+            try:
+                w = w.master
+            except Exception:
+                break
+        if bersaglio is None:
+            # puntatore su bordi, barra di stato, header...: muovo la conversazione
+            bersaglio = self.conv
+        passi = self._wheel_steps(event)
+        if not passi:
+            return None
+        try:
+            bersaglio.yview_scroll(passi, "units")
+        except Exception:
+            return None
+        return "break"
+
+    def _scroll_conv(self, quanto, unita="pages"):
+        try:
+            self.conv.yview_scroll(quanto, unita)
+        except Exception:
+            pass
+        return "break"
+
+    def _scroll_conv_to(self, dove):
+        try:
+            self.conv.see(dove)
+        except Exception:
+            pass
+        return "break"
 
     # --- tema / font ----------------------------------------------------------
     def _apply_theme(self):
@@ -860,6 +974,10 @@ class App:
         self._make_circle(self.header_av, initial, t["accent"], "#ffffff", 40)
         self.header_title.configure(text=title)
         prov = "ChatGPT" if self.settings.get("provider") == "chatgpt" else "Gemini"
+        mod = self._active_model()
+        reale = getattr(self, "last_real_model", None)
+        if reale and reale != mod:
+            mod = "%s → %s" % (mod, reale)      # il backend ne ha usato un altro
         wd = strumenti.get_workdir()
         casa = os.path.expanduser("~")
         if wd == casa:
@@ -868,8 +986,7 @@ class App:
             wd = "~/" + os.path.relpath(wd, casa)
         if len(wd) > 34:
             wd = "..." + wd[-31:]
-        self.header_sub.configure(text="agente • %s • %s • 📁 %s"
-                                  % (prov, self._active_model(), wd))
+        self.header_sub.configure(text="agente • %s • %s • 📁 %s" % (prov, mod, wd))
 
     def _on_search(self, _evt):
         self.filter_text = self.search.get().strip().lower()
@@ -956,9 +1073,169 @@ class App:
         self._update_header()
         self.set_status("modello ChatGPT: " + self.settings["codex_model"])
 
+    # --- elenco modelli (dinamico, non cablato) ------------------------------
+    def _custom(self, prov):
+        cm = self.settings.get("custom_models") or {}
+        return [m for m in (cm.get(prov) or []) if m]
+
+    def _gemini_model_list(self):
+        elenco = list(MODELS)
+        for m in self._custom("gemini"):
+            if m not in elenco:
+                elenco.append(m)
+        return elenco
+
+    def _codex_model_list(self):
+        """(lista di dict con slug/etichetta, origine dell'elenco)."""
+        origine = "provider assente"
+        modelli = []
+        if provider_chatgpt:
+            try:
+                tutti, origine = provider_chatgpt.get_models()
+                modelli = [{"slug": m["slug"],
+                            "label": "%s  (%s)" % (m.get("display_name") or m["slug"],
+                                                   m["slug"])}
+                           for m in provider_chatgpt.visible_models(tutti)]
+            except Exception as e:
+                origine = "errore: %s" % e
+        if not modelli:
+            modelli = [{"slug": s, "label": s} for s in CODEX_MODELS_FALLBACK]
+        noti = {m["slug"] for m in modelli}
+        for s in self._custom("chatgpt"):
+            if s not in noti:
+                modelli.append({"slug": s, "label": s + "  (aggiunto da te)"})
+        # il modello attivo deve comparire sempre, anche se il backend non lo elenca
+        attivo = self.settings.get("codex_model")
+        if attivo and attivo not in {m["slug"] for m in modelli}:
+            modelli.insert(0, {"slug": attivo, "label": attivo + "  (in uso)"})
+        return modelli, origine
+
+    def _rebuild_model_menu(self):
+        m = self.m_model
+        m.delete(0, "end")
+        m.add_command(label="— Gemini (chiave API) —", state="disabled")
+        for mod in self._gemini_model_list():
+            m.add_radiobutton(label="   " + mod, variable=self.model_pick,
+                              value="gemini::" + mod, command=self._on_model_pick)
+        m.add_command(label="   + altro modello Gemini (scrivi il codice)...",
+                      command=lambda: self._ask_custom_model("gemini"))
+        m.add_separator()
+        modelli, origine = self._codex_model_list()
+        m.add_command(label="— ChatGPT (abbonamento) —", state="disabled")
+        for info in modelli:
+            m.add_radiobutton(label="   " + info["label"], variable=self.model_pick,
+                              value="chatgpt::" + info["slug"],
+                              command=self._on_model_pick)
+        m.add_command(label="   + altro modello ChatGPT (scrivi il codice)...",
+                      command=lambda: self._ask_custom_model("chatgpt"))
+        m.add_separator()
+        m.add_command(label="Aggiorna elenco modelli ChatGPT",
+                      command=self._refresh_codex_models)
+        m.add_command(label="Modello in uso: dettagli...", command=self._show_model_info)
+        self._codex_list_origin = origine
+        self.model_pick.set(self._current_pick())
+
+    def _ask_custom_model(self, prov):
+        """Permette di scrivere il codice di un modello nuovo (quando Google o
+        OpenAI aggiornano l'elenco e il programma non lo sa ancora)."""
+        nome = "Gemini" if prov == "gemini" else "ChatGPT (Codex)"
+        esempio = ("es. gemini-3.5-flash" if prov == "gemini" else "es. gpt-5.6-sol")
+        codice = simpledialog.askstring(
+            "Modello " + nome,
+            "Codice esatto del modello (%s).\nViene salvato nell'elenco:" % esempio,
+            parent=self.root)
+        if codice is None:
+            return
+        codice = codice.strip()
+        if not codice:
+            return
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$", codice):
+            messagebox.showerror("Modello", "Codice non valido: usa solo lettere, "
+                                            "numeri, punti, trattini.")
+            return
+        cm = dict(self.settings.get("custom_models") or {})
+        lista = list(cm.get(prov) or [])
+        if codice not in lista:
+            lista.append(codice)
+        cm[prov] = lista
+        self.settings["custom_models"] = cm
+        if prov == "gemini":
+            self.settings["model"] = codice
+            self.model_var.set(codice)
+            self.settings["provider"] = "gemini"
+        else:
+            self.settings["codex_model"] = codice
+            self.codex_model_var.set(codice)
+            if provider_chatgpt and provider_chatgpt.have_auth():
+                self.settings["provider"] = "chatgpt"
+        self.provider_var.set(self.settings["provider"])
+        save_settings(self.settings)
+        self.last_real_model = None
+        self._rebuild_model_menu()
+        self._update_header()
+        self.set_status("modello impostato a mano: " + codice)
+
+    def _refresh_codex_models(self):
+        if not provider_chatgpt:
+            messagebox.showerror("Modelli", "provider_chatgpt.py non trovato.")
+            return
+        if not provider_chatgpt.have_auth():
+            messagebox.showwarning("Modelli", "Serve il login ChatGPT "
+                                              "(codex-auth.json) per chiedere "
+                                              "l'elenco al backend.")
+            return
+        self.set_status("chiedo l'elenco dei modelli a ChatGPT...")
+
+        def worker():
+            try:
+                modelli, origine = provider_chatgpt.get_models(refresh=True)
+                self.ui_queue.put(("codex_models", modelli, origine))
+            except Exception as e:
+                self.ui_queue.put(("codex_models_err", str(e)))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_model_info(self):
+        prov = self.settings.get("provider", "gemini")
+        righe = ["Provider:            %s" % ("ChatGPT (abbonamento, via Codex)"
+                                              if prov == "chatgpt"
+                                              else "Google Gemini (chiave API)"),
+                 "Modello impostato:   %s" % self._active_model()]
+        reale = getattr(self, "last_real_model", None)
+        if reale:
+            righe.append("Modello riportato:   %s%s" % (
+                reale, "" if reale == self._active_model()
+                else "   <-- diverso da quello impostato!"))
+        else:
+            righe.append("Modello riportato:   (ancora nessuna risposta in questa "
+                         "sessione)")
+        livello = self.settings.get("thinking", "Bilanciato")
+        righe.append("Ragionamento:        %s" % livello)
+        if prov == "chatgpt" and provider_chatgpt:
+            slug = self._active_model()
+            info = provider_chatgpt.model_info(slug)
+            righe.append("Effort inviato:      %s"
+                         % provider_chatgpt.effort_for(slug, livello))
+            righe.append("Origine elenco:      %s"
+                         % getattr(self, "_codex_list_origin", "?"))
+            righe.append("Cache elenco:        %s" % provider_chatgpt.MODELS_FILE)
+            if info:
+                righe += ["", "Nome:                %s" % info.get("display_name"),
+                          "Descrizione:         %s" % info.get("description"),
+                          "Ragionamenti:        %s"
+                          % "/".join(info.get("supported_efforts") or []),
+                          "Contesto:            %s token" % info.get("context_window")]
+            else:
+                righe += ["", "Questo codice non e' nell'elenco del backend: l'ho "
+                          "impostato a mano oppure l'elenco e' vecchio.",
+                          "Prova 'Aggiorna elenco modelli ChatGPT'."]
+        else:
+            righe.append("Ragionamento inviato: thinkingBudget=%s"
+                         % THINK_BUDGET.get(livello))
+        self._show_text_window("Modello in uso", "\n".join(righe))
+
     def _current_pick(self):
         prov = self.settings.get("provider", "gemini")
-        mod = (self.settings.get("codex_model", "gpt-5.5") if prov == "chatgpt"
+        mod = ((self.settings.get("codex_model") or DEFAULT_CODEX_MODEL) if prov == "chatgpt"
                else self.settings.get("model"))
         return "%s::%s" % (prov, mod)
 
@@ -984,6 +1261,7 @@ class App:
             self.model_var.set(mod)
         self.provider_var.set(self.settings["provider"])
         save_settings(self.settings)
+        self.last_real_model = None       # cambiato modello: il vecchio non vale piu'
         self._update_header()
         nome = "ChatGPT" if prov == "chatgpt" else "Gemini"
         self.set_status("ora uso: %s — %s" % (nome, mod))
@@ -991,14 +1269,14 @@ class App:
     def _on_provider_change(self):
         # mantenuto per compatibilita': delega al picker unificato
         prov = self.provider_var.get()
-        mod = (self.settings.get("codex_model", "gpt-5.5") if prov == "chatgpt"
+        mod = ((self.settings.get("codex_model") or DEFAULT_CODEX_MODEL) if prov == "chatgpt"
                else self.settings.get("model"))
         self.model_pick.set("%s::%s" % (prov, mod))
         self._on_model_pick()
 
     def _active_model(self):
         if self.settings.get("provider") == "chatgpt":
-            return self.settings.get("codex_model", "gpt-5.5")
+            return (self.settings.get("codex_model") or DEFAULT_CODEX_MODEL)
         return self.settings["model"]
 
     def _login_chatgpt(self):
@@ -1149,12 +1427,15 @@ class App:
                       insertbackground=t["fg"], borderwidth=0,
                       font=("TkFixedFont", max(8, self.settings["font_size"] - 1)),
                       padx=12, pady=10)
-        sb = tk.Scrollbar(win, command=box.yview)
+        sb = tk.Scrollbar(win, command=box.yview, width=16)
         box.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         box.pack(fill="both", expand=True, padx=(10, 0), pady=10)
         box.insert("1.0", testo)
         box.configure(state="disabled")
+        self._bind_wheel(box)
+        win.bind("<Prior>", lambda e: box.yview_scroll(-1, "pages"))
+        win.bind("<Next>", lambda e: box.yview_scroll(1, "pages"))
 
     # --- cartella di lavoro e conferme ---------------------------------------
     def _change_workdir(self):
@@ -1471,36 +1752,66 @@ class App:
         chat = self.current
         threading.Thread(target=self._worker, args=(chat,), daemon=True).start()
 
-    def _worker(self, chat):
-        contents = chat["contents"]
+    def _build_system(self):
+        """Prompt di sistema completo. Ricostruito prima di OGNI chiamata: cosi'
+        identita' del modello, cartella di lavoro e memoria sono sempre aggiornati
+        (il modello reale si conosce solo dopo la prima risposta)."""
         prov = self.settings.get("provider", "gemini")
         nome = ("ChatGPT (abbonamento, via Codex)" if prov == "chatgpt"
                 else "Google Gemini (API)")
-        ident = ("\n\n=== PROVIDER ATTUALE ===\nStai girando tramite %s, modello "
-                 "'%s'. Se l'utente ti chiede quale modello/provider usi, "
-                 "rispondi questo." % (nome, self._active_model()))
+        impostato = self._active_model()
+        # identita': il modello IMPOSTATO piu' quello che il backend ha davvero
+        # riportato (campo modelVersion), che e' la verita'
+        ident = ("\n\n=== PROVIDER ATTUALE ===\nStai girando tramite %s. Modello "
+                 "impostato: '%s'." % (nome, impostato))
+        reale = self.last_real_model
+        if reale:
+            ident += (" Il backend ha riportato di aver usato '%s'%s." % (
+                reale, "" if reale == impostato
+                else " (DIVERSO da quello impostato: se ti chiedono che modello "
+                     "sei, vale questo)"))
+        else:
+            ident += (" Il backend non ha ancora riportato nulla in questa "
+                      "sessione: se non sei sicuro di quale modello sei, dillo "
+                      "invece di inventare.")
+        if prov == "chatgpt" and provider_chatgpt:
+            livello = self.settings.get("thinking", "Bilanciato")
+            ident += (" Livello di ragionamento: %s (effort '%s')."
+                      % (livello, provider_chatgpt.effort_for(impostato, livello)))
+        ident += (" Non tirare a indovinare la tua identita' da quello che "
+                  "ricordi dell'addestramento: usa questi dati.")
         ambiente = ("\n\n=== AMBIENTE ===\nCartella di lavoro: %s\nSistema: %s\n"
                     "Catture schermo: %s"
                     % (strumenti.get_workdir(), strumenti.env_summary(),
                        "disponibili" if strumenti.has_screenshot_tool()
                        else "NON disponibili (proponi 'sudo apt install scrot')"))
-        system = build_system_prompt() + ident + ambiente
+        return build_system_prompt() + ident + ambiente
+
+    def _worker(self, chat):
+        contents = chat["contents"]
         try:
             for _ in range(MAX_TOOL_TURNS):
                 if self.cancel.is_set():
                     break
+                system = self._build_system()
                 if self.settings.get("provider") == "chatgpt":
                     if not provider_chatgpt:
                         self.ui_queue.put(("error", "provider_chatgpt.py non trovato"))
                         break
                     resp = provider_chatgpt.call(
-                        contents, self.settings.get("codex_model", "gpt-5.5"),
+                        contents, (self.settings.get("codex_model") or DEFAULT_CODEX_MODEL),
                         self.settings.get("thinking", "Bilanciato"), system,
                         TOOLS_RESPONSES, cancel=self.cancel,
                         cache_key="chat-" + str(chat.get("id", "")))
                 else:
                     resp = call_gemini(self.api_key, contents, self.settings["model"],
                                        self.settings.get("thinking", "Bilanciato"), system)
+                # il backend riporta il modello davvero usato: cosi' l'header non
+                # mostra un nome inventato dalle impostazioni
+                reale = resp.get("modelVersion")
+                if reale and reale != self.last_real_model:
+                    self.last_real_model = reale
+                    self.ui_queue.put(("real_model", reale))
                 if "error" in resp:
                     self.ui_queue.put(("error", resp["error"].get("message", "errore")))
                     break
@@ -1620,6 +1931,27 @@ class App:
                 elif kind == "workdir":
                     self._update_header()
                     self.set_status("cartella di lavoro: " + ev[1])
+                elif kind == "real_model":
+                    self._update_header()
+                elif kind == "codex_models":
+                    self._rebuild_model_menu()
+                    self._update_header()
+                    visibili = [m for m in ev[1]
+                                if m.get("visibility", "list") == "list"]
+                    self.set_status("elenco modelli aggiornato (%d) — %s"
+                                    % (len(visibili), ev[2]))
+                    messagebox.showinfo(
+                        "Modelli ChatGPT",
+                        "Elenco aggiornato dal backend (%s).\n\n%s\n\nSalvato in %s"
+                        % (ev[2],
+                           "\n".join("  %s — %s" % (m["slug"],
+                                                    m.get("description", ""))
+                                     for m in visibili),
+                           provider_chatgpt.MODELS_FILE))
+                elif kind == "codex_models_err":
+                    self.set_status("elenco modelli non aggiornato")
+                    messagebox.showerror("Modelli ChatGPT",
+                                         "Non ho potuto aggiornare l'elenco:\n" + ev[1])
                 elif kind == "confirm":
                     self._handle_confirm(ev[1], ev[2], ev[3])
                 elif kind == "chatgpt_login_ok":

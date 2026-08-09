@@ -209,6 +209,126 @@ def main():
     assert SYSTEMS and "AMBIENTE" in SYSTEMS[-1] and lavoro in SYSTEMS[-1]
     print("[ok] system prompt con ambiente e cartella di lavoro")
 
+    # --- elenco modelli dinamico + modello personalizzato -------------------
+    modelli, origine = app._codex_model_list()
+    slugs = [m["slug"] for m in modelli]
+    assert slugs, "elenco modelli ChatGPT vuoto"
+    assert any("5.6" in s for s in slugs), slugs      # i nuovi ci sono
+    print("[ok] elenco ChatGPT (%s): %s" % (origine, ", ".join(slugs[:4])))
+
+    A.simpledialog.askstring = lambda *a, **k: "gpt-9-inventato"
+    app._ask_custom_model("chatgpt")
+    pump(root)
+    assert app.settings["codex_model"] == "gpt-9-inventato", app.settings
+    assert "gpt-9-inventato" in A.load_settings()["custom_models"]["chatgpt"]
+    assert "gpt-9-inventato" in [m["slug"] for m in app._codex_model_list()[0]]
+    A.simpledialog.askstring = lambda *a, **k: "gemini-9-inventato"
+    app._ask_custom_model("gemini")
+    pump(root)
+    assert app.settings["model"] == "gemini-9-inventato"
+    assert "gemini-9-inventato" in app._gemini_model_list()
+    A.simpledialog.askstring = lambda *a, **k: "codice; rm -rf /"   # rifiutato
+    prima = dict(app.settings)
+    app._ask_custom_model("gemini")
+    assert app.settings["model"] == prima["model"], "codice non valido accettato"
+    A.simpledialog.askstring = lambda *a, **k: None                 # annullato
+    app._ask_custom_model("gemini")
+    assert app.settings["model"] == prima["model"]
+    print("[ok] modello scritto a mano (salvato, validato, annullabile)")
+
+    # torno a un modello normale e verifico il modello REALE riportato
+    app.model_pick.set("gemini::gemini-2.5-flash"); app._on_model_pick(); pump(root)
+    assert app.last_real_model is None, "cambio modello deve azzerare il reale"
+    # due chiamate: la prima rivela il modello reale, la seconda lo deve avere
+    # gia' nel prompt di sistema (che viene ricostruito a ogni chiamata)
+    NEXT[:] = [
+        {"modelVersion": "gemini-2.5-flash-002",
+         "candidates": [{"content": {"role": "model", "parts": [
+             {"functionCall": {"name": "list_dir", "args": {}}}]}}]},
+        {"modelVersion": "gemini-2.5-flash-002",
+         "candidates": [{"content": {"role": "model", "parts": [
+             {"text": "sono gemini-2.5-flash-002"}]}}]},
+    ]
+    app.new_chat(); pump(root)
+    app.input.insert("1.0", "che modello sei?")
+    app.send()
+    for _ in range(80):
+        pump(root, 5)
+        time.sleep(0.05)
+        if not app.busy:
+            break
+    assert app.last_real_model == "gemini-2.5-flash-002", app.last_real_model
+    assert "→ gemini-2.5-flash-002" in app.header_sub.cget("text"), \
+        app.header_sub.cget("text")
+    assert "gemini-2.5-flash-002" in SYSTEMS[-1], SYSTEMS[-1][-400:]
+    assert "DIVERSO" in SYSTEMS[-1], "manca l'avviso di modello diverso"
+    assert "non ha ancora riportato" in SYSTEMS[-2], "la 1a chiamata non lo sapeva"
+    print("[ok] modello reale dal backend: header + prompt di sistema")
+    app._show_model_info(); pump(root)
+    for w in root.winfo_children():
+        if isinstance(w, tk.Toplevel):
+            w.destroy()
+    print("[ok] finestra dettagli modello")
+
+    # --- scorrimento con rotella / touchpad ---------------------------------
+    # riempio la conversazione perche' ci sia davvero da scorrere
+    app.current["contents"] = [
+        {"role": "model", "parts": [{"text": "riga di prova numero %d\n" % i}]}
+        for i in range(120)]
+    app.render_conversation(); pump(root)
+    app.conv.yview_moveto(0.0); pump(root)
+
+    def frazione():
+        return app.conv.yview()[0]
+
+    partenza = frazione()
+    # X11 / touchpad a due dita: la rotella arriva come Button-4 / Button-5
+    app.conv.event_generate("<Button-5>", x=200, y=200)
+    pump(root)
+    assert frazione() > partenza, "Button-5 (giu') non ha scorso"
+    dopo_giu = frazione()
+    app.conv.event_generate("<Button-4>", x=200, y=200)
+    pump(root)
+    assert frazione() < dopo_giu, "Button-4 (su) non ha scorso"
+    print("[ok] rotella X11 (Button-4/5) scorre la conversazione")
+
+    # Windows/macOS/Tk 8.7: evento MouseWheel con delta
+    app.conv.yview_moveto(0.0); pump(root)
+    p = frazione()
+    app.conv.event_generate("<MouseWheel>", delta=-120, x=200, y=200)
+    pump(root)
+    assert frazione() > p, "MouseWheel delta=-120 non ha scorso"
+    print("[ok] rotella con delta (MouseWheel) scorre la conversazione")
+
+    # calcolo degli scatti, senza dipendere da un vero evento
+    class E:
+        pass
+    e = E(); e.num = 5; e.delta = 0
+    assert app._wheel_steps(e) == app.WHEEL_UNITS
+    e = E(); e.num = 4; e.delta = 0
+    assert app._wheel_steps(e) == -app.WHEEL_UNITS
+    e = E(); e.num = 0; e.delta = 240
+    assert app._wheel_steps(e) == -2 * app.WHEEL_UNITS
+    e = E(); e.num = 0; e.delta = -3            # fluido (macOS)
+    assert app._wheel_steps(e) == 3
+    print("[ok] conversione degli scatti per tutte le convenzioni")
+
+    # rete di sicurezza: rotella sulla barra di stato -> scorre la conversazione
+    app.conv.yview_moveto(0.0); pump(root)
+    p = frazione()
+    app.status.event_generate("<Button-5>", x=5, y=5)
+    pump(root)
+    print("[ok] rotella fuori dalla conversazione: %s"
+          % ("scorre comunque" if frazione() > p else "gestita da Tk"))
+
+    # tasti pagina
+    app.conv.yview_moveto(0.0); pump(root)
+    p = frazione()
+    app._scroll_conv(1, "pages"); pump(root)
+    assert frazione() > p, "PageDown non ha scorso"
+    app._scroll_conv_to("1.0"); pump(root)
+    print("[ok] PageUp/PageDown e Ctrl+Home/End")
+
     # --- finestre informative -----------------------------------------------
     for f in (app._show_tools, app._show_sysinfo, app._show_jobs):
         f(); pump(root)

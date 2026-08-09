@@ -40,6 +40,7 @@ import webbrowser
 
 CONFIG_DIR = os.path.expanduser("~/.config/agente")
 AUTH_FILE = os.path.join(CONFIG_DIR, "codex-auth.json")
+MODELS_FILE = os.path.join(CONFIG_DIR, "codex-models.json")   # cache elenco modelli
 
 CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 AUTHORIZE_URL = "https://auth.openai.com/oauth/authorize"
@@ -62,13 +63,46 @@ JWT_AUTH_CLAIM = "https://api.openai.com/auth"
 # margine prima della scadenza per rinnovare il token (secondi)
 REFRESH_MARGIN = 120
 
-# Livello di ragionamento (stesso selettore di Gemini) -> reasoning.effort
-EFFORT = {"Veloce": "low", "Bilanciato": "medium", "Profondo": "high"}
+MODELS_URL = "https://chatgpt.com/backend-api/codex/models?client_version=0.0.0"
 
-# Modelli accettati dal backend Codex per account ChatGPT (giugno 2026).
-# L'elenco cambia nel tempo: vedi list_models() per chiederlo al backend.
-MODELS = ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini"]
-DEFAULT_MODEL = "gpt-5.5"
+# Livello di ragionamento (stesso selettore di Gemini) -> reasoning.effort.
+# Il valore viene poi verificato contro gli effort che il modello dichiara di
+# supportare (vedi effort_for): i modelli nuovi ne hanno di piu' (max, ultra).
+EFFORT = {"Veloce": "low", "Bilanciato": "medium", "Profondo": "high"}
+EFFORT_SCALE = ["low", "medium", "high", "xhigh", "max", "ultra"]
+
+# L'elenco dei modelli NON e' cablato nel codice: si chiede al backend con
+# get_models() e si tiene in cache in MODELS_FILE. Questo e' solo il paracadute
+# per il primo avvio senza rete (aggiornato ad agosto 2026).
+FALLBACK_MODELS = [
+    {"slug": "gpt-5.6-sol", "display_name": "GPT-5.6-Sol", "priority": 1,
+     "description": "Modello di punta per il coding agentico.",
+     "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+     "default_effort": "low"},
+    {"slug": "gpt-5.6-terra", "display_name": "GPT-5.6-Terra", "priority": 2,
+     "description": "Equilibrato, per il lavoro di ogni giorno.",
+     "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+     "default_effort": "medium"},
+    {"slug": "gpt-5.6-luna", "display_name": "GPT-5.6-Luna", "priority": 3,
+     "description": "Veloce ed economico.",
+     "supported_efforts": ["low", "medium", "high", "xhigh", "max"],
+     "default_effort": "medium"},
+    {"slug": "gpt-5.5", "display_name": "GPT-5.5", "priority": 7,
+     "description": "Frontiera per coding e ricerca complessi.",
+     "supported_efforts": ["low", "medium", "high", "xhigh"],
+     "default_effort": "medium"},
+    {"slug": "gpt-5.4", "display_name": "GPT-5.4", "priority": 16,
+     "description": "Solido per il coding quotidiano.",
+     "supported_efforts": ["low", "medium", "high", "xhigh"],
+     "default_effort": "medium"},
+    {"slug": "gpt-5.4-mini", "display_name": "GPT-5.4-Mini", "priority": 23,
+     "description": "Piccolo e rapido, per compiti semplici.",
+     "supported_efforts": ["low", "medium", "high", "xhigh"],
+     "default_effort": "medium"},
+]
+MODELS = [m["slug"] for m in FALLBACK_MODELS]      # compatibilita'
+DEFAULT_MODEL = FALLBACK_MODELS[0]["slug"]
+MODELS_MAX_AGE = 24 * 3600      # ricontrolla il backend una volta al giorno
 
 MAX_OUTPUT_CHARS = 20000
 
@@ -319,12 +353,15 @@ def refresh(auth):
     return tokens
 
 
-def list_models(auth=None):
-    """Chiede al backend l'elenco dei modelli disponibili per questo account.
-    Ritorna lista di slug (stringhe). Utile se i nomi cambiano nel tempo."""
+def fetch_models(auth=None):
+    """Chiede al backend l'elenco dei modelli di QUESTO account e lo normalizza.
+
+    Ritorna lista di dict: slug, display_name, description, priority,
+    visibility, supported_efforts, default_effort, context_window.
+    Solleva eccezione se la rete o il login non vanno.
+    """
     auth = ensure_valid(auth)
-    url = "https://chatgpt.com/backend-api/codex/models?client_version=0.0.0"
-    req = urllib.request.Request(url)
+    req = urllib.request.Request(MODELS_URL)
     req.add_header("Authorization", "Bearer %s" % auth["access_token"])
     if auth.get("account_id"):
         req.add_header("chatgpt-account-id", auth["account_id"])
@@ -333,7 +370,128 @@ def list_models(auth=None):
     req.add_header("Accept", "application/json")
     with urllib.request.urlopen(req, context=_ctx(), timeout=30) as r:
         data = json.loads(r.read().decode("utf-8"))
-    return [m.get("slug") for m in data.get("models", []) if m.get("slug")]
+    out = []
+    for m in data.get("models") or []:
+        slug = m.get("slug")
+        if not slug:
+            continue
+        efforts = [e.get("effort") for e in (m.get("supported_reasoning_levels") or [])
+                   if e.get("effort")]
+        out.append({
+            "slug": slug,
+            "display_name": m.get("display_name") or slug,
+            "description": m.get("description") or "",
+            "priority": m.get("priority", 999),
+            "visibility": m.get("visibility", "list"),
+            "supported_efforts": efforts or list(EFFORT.values()),
+            "default_effort": m.get("default_reasoning_level") or "medium",
+            "context_window": m.get("context_window") or 0,
+        })
+    out.sort(key=lambda d: (d.get("priority", 999), d["slug"]))
+    return out
+
+
+def list_models(auth=None):
+    """Compatibilita': solo gli slug, chiesti al backend."""
+    return [m["slug"] for m in fetch_models(auth)]
+
+
+def _load_models_cache():
+    try:
+        with open(MODELS_FILE, "r") as f:
+            data = json.load(f)
+        if isinstance(data.get("models"), list) and data["models"]:
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def _save_models_cache(models):
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(MODELS_FILE, "w") as f:
+            json.dump({"fetched": int(time.time()), "models": models}, f, indent=1)
+    except Exception:
+        pass
+
+
+def get_models(refresh=False, max_age=MODELS_MAX_AGE):
+    """Elenco dei modelli, senza niente cablato nel codice.
+
+    Ordine di preferenza: cache recente -> backend -> cache vecchia ->
+    FALLBACK_MODELS. Ritorna (models, origine) dove origine e' una stringa
+    leggibile ('backend', 'cache di <data>', 'elenco incorporato').
+    """
+    cache = _load_models_cache()
+    eta = (time.time() - cache.get("fetched", 0)) if cache else None
+    if cache and not refresh and eta is not None and eta < max_age:
+        return cache["models"], "cache (%s)" % _quando(cache.get("fetched"))
+    if have_auth():
+        try:
+            models = fetch_models()
+            if models:
+                _save_models_cache(models)
+                return models, "backend"
+        except Exception as e:
+            if cache:
+                return cache["models"], "cache (%s; backend non raggiungibile: %s)" % (
+                    _quando(cache.get("fetched")), str(e)[:60])
+            return list(FALLBACK_MODELS), "elenco incorporato (backend non raggiungibile)"
+    if cache:
+        return cache["models"], "cache (%s)" % _quando(cache.get("fetched"))
+    return list(FALLBACK_MODELS), "elenco incorporato (nessun login)"
+
+
+def _quando(ts):
+    if not ts:
+        return "?"
+    try:
+        return time.strftime("%d/%m/%Y %H:%M", time.localtime(int(ts)))
+    except Exception:
+        return "?"
+
+
+def visible_models(models=None):
+    """Solo i modelli da mostrare nel menu (il backend nasconde gli alias)."""
+    if models is None:
+        models, _ = get_models()
+    return [m for m in models if m.get("visibility", "list") == "list"]
+
+
+def model_info(slug, models=None):
+    """Metadati di un modello, o None se sconosciuto."""
+    if models is None:
+        models, _ = get_models()
+    for m in models:
+        if m.get("slug") == slug:
+            return m
+    return None
+
+
+def effort_for(slug, thinking="Bilanciato", models=None):
+    """Il reasoning.effort da mandare, verificato contro cio' che il modello
+    dichiara di supportare. Se il livello chiesto non c'e', scende al piu'
+    vicino disponibile invece di far fallire la chiamata."""
+    voluto = EFFORT.get(thinking, "medium")
+    info = model_info(slug, models)
+    if not info:
+        return voluto
+    supportati = info.get("supported_efforts") or []
+    if not supportati or voluto in supportati:
+        return voluto
+    # scendo (e se non c'e' niente sotto, salgo) lungo la scala degli effort
+    try:
+        i = EFFORT_SCALE.index(voluto)
+    except ValueError:
+        return info.get("default_effort", "medium")
+    for j in range(i - 1, -1, -1):
+        if EFFORT_SCALE[j] in supportati:
+            return EFFORT_SCALE[j]
+    for j in range(i + 1, len(EFFORT_SCALE)):
+        if EFFORT_SCALE[j] in supportati:
+            return EFFORT_SCALE[j]
+    return info.get("default_effort", "medium")
 
 
 def ensure_valid(auth=None):
@@ -473,14 +631,15 @@ def call(contents, model, thinking="Bilanciato", system="", tools=None,
         return {"error": {"message": str(e)}}
 
     cache_key = cache_key or str(uuid.uuid4())
+    slug = model or DEFAULT_MODEL
     body = {
-        "model": model or DEFAULT_MODEL,
+        "model": slug,
         "instructions": system or "",
         "input": contents_to_input(contents),
         "tools": tools or [],
         "tool_choice": "auto",
         "parallel_tool_calls": True,
-        "reasoning": {"effort": EFFORT.get(thinking, "medium"), "summary": "auto"},
+        "reasoning": {"effort": effort_for(slug, thinking), "summary": "auto"},
         "store": False,
         "stream": True,
         "include": ["reasoning.encrypted_content"],
@@ -513,6 +672,15 @@ def call(contents, model, thinking="Bilanciato", system="", tools=None,
             msg = "Accesso negato (403): controlla account/abbonamento. " + msg
         elif e.code == 429:
             msg = "Limite di utilizzo raggiunto (429). " + msg
+        elif e.code == 400 and "model" in msg.lower():
+            # slug sbagliato o ritirato: dico subito quali sono quelli veri
+            try:
+                disponibili = ", ".join(m["slug"] for m in visible_models())
+            except Exception:
+                disponibili = ", ".join(MODELS)
+            msg = ("il modello '%s' non e' accettato dal backend. Disponibili "
+                   "ora: %s. (Impostazioni > Modello > Aggiorna elenco.) %s"
+                   % (slug, disponibili, msg))
         return {"error": {"message": "HTTP %s: %s" % (e.code, msg[:600])}}
     except urllib.error.URLError as e:
         return {"error": {"message": "Rete: %s" % e.reason}}
@@ -520,6 +688,8 @@ def call(contents, model, thinking="Bilanciato", system="", tools=None,
     output_items = {}   # id -> item completo (da output_item.done)
     order = []          # ordine di completamento
     final_output = None
+    modello_reale = None    # quello che il backend dice di aver usato davvero
+    usage = None
     try:
         for raw in resp:
             if cancel is not None and cancel.is_set():
@@ -535,6 +705,14 @@ def call(contents, model, thinking="Bilanciato", system="", tools=None,
             except Exception:
                 continue
             etype = evt.get("type", "")
+            # il backend riporta il modello davvero usato: lo teniamo per
+            # mostrarlo (puo' differire dallo slug chiesto, es. alias/routing)
+            r_obj = evt.get("response")
+            if isinstance(r_obj, dict):
+                if r_obj.get("model"):
+                    modello_reale = r_obj["model"]
+                if r_obj.get("usage"):
+                    usage = r_obj["usage"]
             if etype == "response.output_text.delta":
                 if on_text:
                     try:
@@ -572,7 +750,12 @@ def call(contents, model, thinking="Bilanciato", system="", tools=None,
     parts = _output_items_to_parts(items)
     if not parts:
         parts = [{"text": ""}]
-    return {"candidates": [{"content": {"role": "model", "parts": parts}}]}
+    out = {"candidates": [{"content": {"role": "model", "parts": parts}}],
+           "modelVersion": modello_reale or slug,      # stesso campo di Gemini
+           "requestedModel": slug}
+    if usage:
+        out["usageMetadata"] = usage
+    return out
 
 
 # ----------------------------------------------------------------------------
@@ -602,12 +785,18 @@ def _cli():
         print("Login presente. account_id=%s, access_token scade tra %d s%s"
               % (a.get("account_id"), left, " (SCADUTO)" if left < 0 else ""))
     elif cmd == "models":
-        try:
-            for slug in list_models():
-                print("  " + slug)
-        except Exception as e:
-            print("ERRORE: %s" % e)
-            sys.exit(1)
+        # 'models' usa la cache se recente, 'models --aggiorna' forza il backend
+        forza = any(a in ("--aggiorna", "--refresh", "-r") for a in sys.argv[2:])
+        modelli, origine = get_models(refresh=forza)
+        print("Origine elenco: %s" % origine)
+        for m in modelli:
+            nascosto = "" if m.get("visibility") == "list" else "   [nascosto]"
+            print("  %-18s %-18s %s%s" % (m["slug"], m.get("display_name", ""),
+                                          m.get("description", ""), nascosto))
+            print("  %18s ragionamento: %s (default %s), contesto %s token"
+                  % ("", "/".join(m.get("supported_efforts") or []),
+                     m.get("default_effort"), m.get("context_window") or "?"))
+        print("\nCache: %s" % MODELS_FILE)
     elif cmd == "refresh":
         try:
             a = refresh(load_auth())

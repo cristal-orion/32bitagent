@@ -149,12 +149,68 @@ def test_roundtrip_callids():
     ok("round-trip call_id (call <-> output)")
 
 
+FAKE_MODELS = [
+    {"slug": "gpt-9-nuovo", "display_name": "GPT-9", "priority": 1,
+     "visibility": "list", "description": "finto",
+     "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+     "default_effort": "low", "context_window": 999},
+    {"slug": "gpt-9-alias", "display_name": "Alias", "priority": 1,
+     "visibility": "hide", "description": "alias nascosto",
+     "supported_efforts": ["low"], "default_effort": "low", "context_window": 9},
+    {"slug": "gpt-8-solo-low", "display_name": "Solo low", "priority": 5,
+     "visibility": "list", "description": "supporta solo low",
+     "supported_efforts": ["low"], "default_effort": "low", "context_window": 9},
+]
+
+
+def test_models_cache(tmpdir):
+    """L'elenco non e' cablato: si legge dalla cache su disco."""
+    import os
+    P.MODELS_FILE = os.path.join(tmpdir, "codex-models.json")
+    P.CONFIG_DIR = tmpdir
+    P._save_models_cache(FAKE_MODELS)
+    modelli, origine = P.get_models()
+    assert [m["slug"] for m in modelli] == [m["slug"] for m in FAKE_MODELS], modelli
+    assert origine.startswith("cache"), origine
+    visibili = [m["slug"] for m in P.visible_models(modelli)]
+    assert visibili == ["gpt-9-nuovo", "gpt-8-solo-low"], visibili
+    assert P.model_info("gpt-9-nuovo", modelli)["context_window"] == 999
+    assert P.model_info("mai-visto", modelli) is None
+    ok("elenco modelli da cache (+ filtro dei nascosti)")
+
+
+def test_effort_clamp(tmpdir):
+    """Il livello di ragionamento si adatta a cio' che il modello supporta."""
+    assert P.effort_for("gpt-9-nuovo", "Veloce") == "low"
+    assert P.effort_for("gpt-9-nuovo", "Bilanciato") == "medium"
+    assert P.effort_for("gpt-9-nuovo", "Profondo") == "high"
+    # modello che supporta solo 'low': Profondo deve scendere, non far fallire
+    assert P.effort_for("gpt-8-solo-low", "Profondo") == "low"
+    assert P.effort_for("gpt-8-solo-low", "Bilanciato") == "low"
+    # modello sconosciuto: si manda il valore chiesto
+    assert P.effort_for("mai-visto", "Profondo") == "high"
+    ok("reasoning.effort adattato al modello")
+
+
+def test_fallback_non_vuoto():
+    slugs = [m["slug"] for m in P.FALLBACK_MODELS]
+    assert P.DEFAULT_MODEL in slugs and len(slugs) >= 4, slugs
+    for m in P.FALLBACK_MODELS:
+        assert m.get("supported_efforts") and m.get("display_name")
+    ok("paracadute per il primo avvio senza rete")
+
+
 def main():
+    import tempfile
+    tmpdir = tempfile.mkdtemp(prefix="prov_test_")
     print("Test provider_chatgpt (headless, no rete):")
     for fn in [test_pkce, test_jwt_account, test_authorize_url,
                test_tools_conversion, test_contents_to_input,
-               test_output_to_parts, test_roundtrip_callids]:
+               test_output_to_parts, test_roundtrip_callids,
+               test_fallback_non_vuoto]:
         fn()
+    for fn in [test_models_cache, test_effort_clamp]:
+        fn(tmpdir)
     print("\nTutti i test passati.")
 
 
